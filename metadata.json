@@ -1,0 +1,6 @@
+{
+  "name": "Papillon 3D — Quiet Voxel Forest",
+  "description": "A 3D voxel and pixel-art butterfly exploration game set in a sunlit forest clearing with a pond, flowers, nectar rings, and a patrolling frog.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

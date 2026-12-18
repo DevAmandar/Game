@@ -1,0 +1,1871 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Papillon — A Quiet Forest</title>
+<style>
+  html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#0c1712;overscroll-behavior:none;}
+  canvas{position:fixed;left:0;top:0;width:100vw!important;height:100vh!important;display:block;
+         image-rendering:pixelated;image-rendering:crisp-edges;cursor:default;touch-action:none;}
+  #boot{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#0c1712;
+        color:#cdb98c;font:13px/1 "Courier New",monospace;letter-spacing:3px;text-transform:uppercase;z-index:4;}
+  #err{position:fixed;inset:0;display:none;align-items:center;justify-content:center;color:#e9dcc0;
+       font:16px/1.6 monospace;text-align:center;padding:24px;white-space:pre-wrap;background:#0c1712;z-index:5;}
+</style>
+</head>
+<body>
+<div id="boot">Growing the forest...</div>
+<div id="err">p5.js could not be loaded. Please check your connection and reload.</div>
+<script src="https://cdn.jsdelivr.net/npm/p5@1.9.0/lib/p5.min.js"></script>
+<script>
+'use strict';
+/* ============================================================================
+   PAPILLON — a quiet pixel-art forest sandbox
+   Sections: 1 Config · 2 Utils · 3 Sprites · 4 World gen · 5 Entities
+             6 Simulation · 7 Camera & day/night · 8 Render · 9 Input & loop
+   ============================================================================ */
+
+/* ============================== 1. CONFIG ================================= */
+const WORLD = 2400, HALF_W = 1200;
+const POND = { x: 1200, y: 1200, rx: 300, ry: 236 };
+const DAY_LEN = 120;            // seconds for a full dawn→day→dusk→night cycle
+const DAY_START = 0.22;         // begin mid-morning
+const AI_COUNT = 14;
+const FROG_RANGE = 110;         // strike trigger distance
+const FROG_REACH = 150;         // maximum tongue length
+const FROG_TELE = 0.52;         // tension telegraph before lashing (aim locks here)
+const FROG_COOLDOWN = 1.9;
+const PATH_ANGLES = [0.35, 1.85, 2.40, 3.50, 5.05]; // last-but-two path leads from the start flower to the pond
+const PLAYER_HEADING0 = -0.72;  // opening view: looking up the trail toward the pond
+const PLAYER_CFG = { accel: 440, maxSpeed: 128, drag: 2.5, r: 7 };
+const START = { x: 835, y: 1530 };  // safe flower outside the frog's patrol range
+
+/* ============================== 2. UTILS ================================== */
+const TAU = Math.PI * 2;
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+const dist2 = (ax, ay, bx, by) => { const dx = ax - bx, dy = ay - by; return dx * dx + dy * dy; };
+function angLerp(a, b, t) { let d = ((b - a + Math.PI) % TAU + TAU) % TAU - Math.PI; return a + d * t; }
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function hash2(x, y) {
+  let h = Math.imul(x | 0, 374761393) + Math.imul(y | 0, 668265263) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+function makeCanvas(w, h) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const x = c.getContext('2d'); x.imageSmoothingEnabled = false; return [c, x];
+}
+function PX(c, x, y, w, h, col) { c.fillStyle = col; c.fillRect(Math.round(x), Math.round(y), w, h); }
+function disc(c, cx, cy, r, col) {
+  c.fillStyle = col; const rr = r * r;
+  for (let dy = -Math.ceil(r); dy <= Math.ceil(r); dy++) {
+    const half = Math.floor(Math.sqrt(Math.max(0, rr - dy * dy)));
+    if (half >= 0) c.fillRect(Math.round(cx - half), Math.round(cy + dy), half * 2 + 1, 1);
+  }
+}
+function ellip(c, cx, cy, rx, ry, col) {
+  c.fillStyle = col;
+  for (let dy = -Math.ceil(ry); dy <= Math.ceil(ry); dy++) {
+    const t = 1 - (dy * dy) / (ry * ry + 0.001);
+    if (t < 0) continue;
+    const half = Math.floor(rx * Math.sqrt(t));
+    c.fillRect(Math.round(cx - half), Math.round(cy + dy), half * 2 + 1, 1);
+  }
+}
+function stamp(c, x0, y0, x1, y1, size, col) {
+  c.fillStyle = col; const dx = x1 - x0, dy = y1 - y0;
+  const steps = Math.max(1, Math.ceil(Math.hypot(dx, dy) * 1.4));
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps, x = Math.round(x0 + dx * t - size / 2), y = Math.round(y0 + dy * t - size / 2);
+    c.fillRect(x, y, size, size);
+  }
+}
+function wrapAngle(a) { a = (a + Math.PI) % TAU; if (a < 0) a += TAU; return a - Math.PI; }
+function valueNoise(n, rng) {
+  const g = new Float32Array(n * n); for (let i = 0; i < g.length; i++) g[i] = rng();
+  return { g, n };
+}
+function sampleNoise(N, u, v) {
+  const n = N.n, g = N.g, fx = clamp(u, 0, 1) * (n - 1), fy = clamp(v, 0, 1) * (n - 1);
+  const x0 = Math.floor(fx), y0 = Math.floor(fy), x1 = Math.min(n - 1, x0 + 1), y1 = Math.min(n - 1, y0 + 1);
+  const tx = fx - x0, ty = fy - y0, a = g[y0 * n + x0], b = g[y0 * n + x1], c = g[y1 * n + x0], d = g[y1 * n + x1];
+  const sx = tx * tx * (3 - 2 * tx), sy = ty * ty * (3 - 2 * ty);
+  return lerp(lerp(a, b, sx), lerp(c, d, sx), sy);
+}
+
+/* ============================== 3. SPRITES ================================ */
+/* --- 3a. Butterfly palettes & wing-frame generator ------------------------ */
+const PAL_PLAYER = { o: '#3a1430', m: '#ff4f8f', b: '#ffc23d', s: '#fff3c4', d: '#c72f6b', body: '#3b1f36', hi: '#ffe9a8' };
+const PAL_AI = [
+  { o: '#152a4a', m: '#49b6ff', b: '#9fe6ff', s: '#f4fbff', d: '#2b86d4', body: '#1d2438', hi: '#dff4ff' },
+  { o: '#43250f', m: '#ffc53a', b: '#ff8b3d', s: '#fff6d8', d: '#dd981c', body: '#3a2314', hi: '#fff0b5' },
+  { o: '#2a1947', m: '#b184ff', b: '#e3bcff', s: '#fff3ff', d: '#7f56d8', body: '#241a3a', hi: '#f1e4ff' },
+  { o: '#0f3834', m: '#57e0bd', b: '#b9ffe3', s: '#f4fff8', d: '#27a791', body: '#132e2c', hi: '#e4fff4' },
+  { o: '#42201b', m: '#ff895c', b: '#ffd166', s: '#fff4de', d: '#d45a3b', body: '#3b201c', hi: '#ffe7c2' },
+  { o: '#43303c', m: '#fff1df', b: '#ffd2cb', s: '#ffffff', d: '#cdb6b5', body: '#3e2d36', hi: '#ffffff' },
+  { o: '#35121e', m: '#f2416c', b: '#ff9fb6', s: '#ffe6ee', d: '#b31c49', body: '#2f131a', hi: '#ffe1ea' },
+  { o: '#1c1a44', m: '#7b7dff', b: '#ff9de6', s: '#fff0ff', d: '#4c49cf', body: '#1c1933', hi: '#ece7ff' }
+];
+const WING_SPANS = [9.0, 7.8, 5.2, 7.8];
+
+function buildButterfly(pal, k) {
+  const halfW = Math.ceil(11.4 * k) + 1, cy = Math.ceil(8.8 * k), Wd = halfW * 2 + 1, Ht = cy * 2 + 1;
+  const frames = [];
+  for (let f = 0; f < 4; f++) {
+    const s = WING_SPANS[f];
+    const [c, x] = makeCanvas(Wd, Ht);
+    const mask = new Uint8Array(Wd * Ht);
+    const uCx = 1.6 + 0.55 * s, uRx = 0.45 * s + 0.8, uRy = 3.2 + 0.07 * s;
+    const lCx = 1.4 + 0.42 * s, lRx = 0.36 * s + 0.6, lRy = 2.2 + 0.06 * s;
+    for (let py = 0; py < Ht; py++) for (let px = 0; px < Wd; px++) {
+      const lx = px - halfW, ly = (py - cy) / k, ax = Math.abs(lx) / k;
+      const ue = ((ax - uCx) / uRx) ** 2 + ((ly + 3.4) / uRy) ** 2;
+      const le = ((ax - lCx) / lRx) ** 2 + ((ly - 2.4) / lRy) ** 2;
+      const root = ax <= 2.2 && ly >= -4.0 && ly <= 1.8;
+      if (ue <= 1 || (ax <= 3.2 && ly >= -2 && ly <= 1.6)) mask[py * Wd + px] = 1;
+      else if (le <= 1) mask[py * Wd + px] = 2;
+    }
+    for (let py = 0; py < Ht; py++) for (let px = 0; px < Wd; px++) {
+      const i = py * Wd + px, m = mask[i]; if (!m) continue;
+      const lx = px - halfW, ly = (py - cy) / k, ax = Math.abs(lx) / k;
+      let col;
+      if ((px > 0 && !mask[i - 1]) || (px < Wd - 1 && !mask[i + 1]) || (py > 0 && !mask[i - Wd]) || (py < Ht - 1 && !mask[i + Wd])) col = pal.o;
+      else if (m === 1) {
+        const ex = (ax - uCx) / uRx, ey = (ly + 3.4) / uRy, rr = Math.hypot(ex, ey);
+        col = rr > 0.76 ? pal.d : rr < 0.27 ? pal.s : rr < 0.43 ? pal.b : pal.m;
+        if (col === pal.m && ex > 0.1 && ex < 0.55 && Math.abs(ey + 0.52) < 0.055) col = pal.d;
+      } else {
+        const ex = (ax - lCx) / lRx, ey = (ly - 2.4) / lRy, rr = Math.hypot(ex, ey);
+        col = rr > 0.8 ? pal.d : rr < 0.16 ? pal.s : rr < 0.4 ? pal.b : pal.m;
+      }
+      PX(x, px, py, 1, 1, col);
+    }
+    // antennae
+    for (let sgn = -1; sgn <= 1; sgn += 2) {
+      for (let i = 0; i < 4; i++) {
+        const ax = halfW + sgn * Math.round((1 + i * 0.55) * k);
+        const ay = cy - Math.round((5.2 + i * 1.05) * k);
+        PX(x, ax, ay, 1, 1, i === 3 ? pal.s : pal.body);
+      }
+    }
+    // body (head → thorax → abdomen, top-down)
+    const r = v => Math.max(1, Math.round(v * k));
+    for (let yy = cy - r(5.2); yy <= cy - r(4.2); yy++) { PX(x, halfW - 1, yy, 3, 1, pal.body); PX(x, halfW, yy, 1, 1, pal.hi); }
+    for (let yy = cy - r(4.2) + 1; yy <= cy + r(1.2); yy++) { PX(x, halfW - 1, yy, 3, 1, pal.body); if (yy % 2 === 0) PX(x, halfW - 1, yy, 1, 1, pal.hi); }
+    for (let yy = cy + r(1.2) + 1; yy <= cy + r(5.2); yy++) {
+      const wdt = (yy - cy) / k < 3.2 ? 1 : 0;
+      PX(x, halfW - wdt, yy, wdt * 2 + 1, 1, pal.body);
+      if (wdt === 1 && ((yy - cy) % Math.max(2, Math.round(2 * k)) === 0)) PX(x, halfW, yy, 1, 1, pal.hi);
+    }
+    frames.push(c);
+  }
+  return { frames, halfW, cy, Wd, Ht };
+}
+
+/* --- 3e. Small baked props: bushes, rocks, lily pads, reeds --------------- */
+function buildBush(seed) {
+  const rng = mulberry32(seed), [c, x] = makeCanvas(38, 28);
+  const rose = rng() > 0.55, lobes = [[19, 17, 10], [11, 18, 8], [27, 18, 8], [15, 11, 8], [24, 10, 8]];
+  for (let py = 0; py < 28; py++) for (let px = 0; px < 38; px++) {
+    let inside = false, bd = 9;
+    for (const l of lobes) { const dd = Math.hypot(px - l[0], py - l[1]) / l[2]; if (dd < 1.0 + (hash2(px + seed, py) - 0.5) * 0.08) { inside = true; bd = Math.min(bd, dd); } }
+    if (!inside) continue;
+    const edge = !inside || px === 0 || py === 0 || px === 37 || py === 27 || (() => { for (const [ox, oy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) { let ins = false; for (const l of lobes) if (Math.hypot(px + ox - l[0], py + oy - l[1]) / l[2] < 0.98) ins = true; if (!ins) return true; } return false; })();
+    if (edge) { PX(x, px, py, 1, 1, '#193e2c'); continue; }
+    const l = -(px - 19) * 0.04 - (py - 14) * 0.10 + (hash2(px * 3, py * 3 + seed) - 0.5) * 0.35;
+    PX(x, px, py, 1, 1, l > 0.45 ? '#8fc16a' : l > 0.2 ? '#6ca85a' : l > -0.05 ? '#4a8a4b' : l > -0.3 ? '#37733f' : '#2a5d38');
+  }
+  if (rose) for (let i = 0; i < 5; i++) { const bx = 7 + Math.floor(rng() * 24), by = 8 + Math.floor(rng() * 13); PX(x, bx, by, 2, 2, '#d8576b'); PX(x, bx, by, 1, 1, '#ff9aa8'); }
+  else for (let i = 0; i < 4; i++) { const bx = 7 + Math.floor(rng() * 24), by = 8 + Math.floor(rng() * 13); PX(x, bx, by, 2, 1, '#a7ce76'); }
+  return c;
+}
+function buildRock(seed) {
+  const rng = mulberry32(seed), [c, x] = makeCanvas(24, 18), rx = 8 + rng() * 2, ry = 5 + rng() * 1.5, cx = 12, cy = 10;
+  ellip(x, cx, cy, rx + 1, ry + 1, '#3f4644');
+  ellip(x, cx, cy, rx, ry, '#7d8782');
+  ellip(x, cx - 1.5, cy - 1.5, rx * 0.66, ry * 0.62, '#9ba49c');
+  ellip(x, cx - 2.4, cy - 2.3, rx * 0.32, ry * 0.28, '#c1c8bb');
+  ellip(x, cx + rx * 0.35, cy + ry * 0.35, rx * 0.4, ry * 0.35, '#626c69');
+  if (rng() > 0.45) { PX(x, cx - 3, cy + 1, 4, 2, '#5c9152'); PX(x, cx - 2, cy, 2, 1, '#83b465'); }
+  return c;
+}
+function buildLily(seed, withFlower) {
+  const rng = mulberry32(seed), [c, x] = makeCanvas(22, 16), cx = 11, cy = 8, rx = 7 + Math.floor(rng() * 2), ry = 4.6 + rng() * 0.8;
+  ellip(x, cx, cy, rx + 1, ry + 1, '#1d5e58'); ellip(x, cx, cy, rx, ry, '#3f9b6e');
+  ellip(x, cx - 1, cy - 1, rx * 0.72, ry * 0.62, '#65b77d');
+  ellip(x, cx - 2, cy - 2, rx * 0.3, ry * 0.24, '#9bd391');
+  // notch on the lily pad (lets the water show through)
+  x.clearRect(cx + 1, cy - 1, 4, 2); PX(x, cx + 1, cy + 1, 3, 1, '#2f8468');
+  if (withFlower) {
+    const fx = cx + 3, fy = cy - 2;
+    for (let i = 0; i < 5; i++) { const a = i * TAU / 5 - 0.4; disc(x, fx + Math.cos(a) * 2.2, fy + Math.sin(a) * 2.0, 1.8, '#d670a0'); }
+    for (let i = 0; i < 5; i++) { const a = i * TAU / 5 - 0.4; disc(x, fx + Math.cos(a) * 2.2 - 0.3, fy + Math.sin(a) * 2.0 - 0.3, 1.1, '#ffc0da'); }
+    PX(x, fx - 1, fy - 1, 2, 2, '#ffe37a');
+  }
+  return c;
+}
+function buildReeds(seed) {
+  const rng = mulberry32(seed), [c, x] = makeCanvas(26, 24), col = ['#3d7a4a', '#5a9a58', '#83b56a', '#2c5e3d'];
+  for (let i = 0; i < 7; i++) {
+    const bx = 4 + Math.floor(rng() * 18), hh = 9 + Math.floor(rng() * 12), lean = Math.floor((rng() - 0.5) * 6);
+    for (let k = 0; k < hh; k++) {
+      const xx = bx + Math.round(lean * Math.pow(k / hh, 1.5)), yy = 23 - k;
+      PX(x, xx, yy, 1, 1, k > hh * 0.6 ? col[1] : col[0]);
+    }
+    if (rng() > 0.55) { PX(x, bx + lean, 23 - hh, 2, 4, '#6e4a2b'); PX(x, bx + lean, 23 - hh, 1, 2, '#94683e'); }
+    else PX(x, bx + lean, 23 - hh, 1, 2, col[2]);
+  }
+  return c;
+}
+
+/* --- 3f. Perspective sprites: hero butterfly (seen from behind/above) ----- */
+const HERO_PAL = {
+  o: '#2a0e24', border: '#38112f', vein: '#451438', deep: '#a91f5b', main: '#ff4d8a', hot: '#ff7a5c',
+  gold: '#ffc23d', light: '#ffe27a', spot: '#fff6d8', body: '#2c1226', bodyHi: '#5e2a40', bodyGold: '#ffcf6a'
+};
+function buildHeroButterfly(pal) {
+  const W = 112, H = 94, cx = 56, cy = 48, R = 48, frames = [];
+  const CA = Math.cos(-0.41), SA = Math.sin(-0.41), CB = Math.cos(0.22), SB = Math.sin(0.22);
+  const FOLDS = [0, 0.11, 0.36, 0.11], LIFTS = [0, 2.5, 8, 2.5];
+  for (let f = 0; f < 4; f++) {
+    const [c, x] = makeCanvas(W, H);
+    const mask = new Uint8Array(W * H), which = new Uint8Array(W * H), dist = new Uint8Array(W * H);
+    const foldK = 1 / (1 - FOLDS[f] * 0.92), lift = LIFTS[f];
+    for (let y = 0; y < H; y++) for (let xx = 0; xx < W; xx++) {
+      const sxp = xx - cx, dy = y - cy, ax = Math.abs(sxp), axS = ax * foldK, dyS = dy + lift * Math.pow(Math.min(1, axS / R), 1.5) + lift * 0.12;
+      const u = axS - 0.55 * R, v = dyS + 0.16 * R, u1 = u * CA + v * SA, v1 = -u * SA + v * CA;
+      const fore = (u1 * u1) / (0.47 * R * 0.47 * R) + (v1 * v1) / (0.33 * R * 0.33 * R) <= 1;
+      const u2 = axS - 0.36 * R, v2 = dyS - 0.32 * R, u2r = u2 * CB + v2 * SB, v2r = -u2 * SB + v2 * CB;
+      const hind = (u2r * u2r) / (0.35 * R * 0.35 * R) + (v2r * v2r) / (0.31 * R * 0.31 * R) <= 1;
+      const root = axS < 4.2 && dyS > -9 && dyS < 13;
+      if (!fore && !hind && !root) continue;
+      mask[y * W + xx] = 1; which[y * W + xx] = fore ? 1 : hind ? 2 : 1;
+    }
+    const q = [];
+    for (let y = 0; y < H; y++) for (let xx = 0; xx < W; xx++) {
+      const i = y * W + xx; if (!mask[i]) continue;
+      if (xx === 0 || y === 0 || xx === W - 1 || y === H - 1 || !mask[i - 1] || !mask[i + 1] || !mask[i - W] || !mask[i + W]) { dist[i] = 1; q.push(i); }
+    }
+    for (let h = 0; h < q.length; h++) {
+      const i = q[h], px = i % W, py = (i / W) | 0, d = dist[i];
+      if (px > 0 && mask[i - 1] && !dist[i - 1]) { dist[i - 1] = d + 1; q.push(i - 1); }
+      if (px < W - 1 && mask[i + 1] && !dist[i + 1]) { dist[i + 1] = d + 1; q.push(i + 1); }
+      if (py > 0 && mask[i - W] && !dist[i - W]) { dist[i - W] = d + 1; q.push(i - W); }
+      if (py < H - 1 && mask[i + W] && !dist[i + W]) { dist[i + W] = d + 1; q.push(i + W); }
+    }
+    for (let y = 0; y < H; y++) for (let xx = 0; xx < W; xx++) {
+      const i = y * W + xx; if (!mask[i]) continue;
+      const d = dist[i], sxp = xx - cx, dy = y - cy, ax = Math.abs(sxp), axS = ax * foldK, dyS = dy + lift * Math.pow(Math.min(1, axS / R), 1.5) + lift * 0.12;
+      const fore = which[i] === 1;
+      const theta = fore ? Math.atan2(dyS + 3, axS - 6) : Math.atan2(dyS - 8, axS - 4);
+      const rad = fore ? Math.hypot(axS - 6, dyS + 3) : Math.hypot(axS - 4, dyS - 8);
+      let col;
+      if (d === 1) col = pal.o;
+      else if (d <= 3) {
+        col = pal.border;
+        if (d === 2 && ((Math.floor((theta + Math.PI) / TAU * 32) + (fore ? 0 : 1)) % 3 === 0)) col = pal.spot;
+      } else {
+        let vein = false;
+        if (rad > (fore ? 12 : 8)) { const sec = (theta + Math.PI) / (TAU / 24), fr = sec - Math.floor(sec); vein = Math.abs(fr - 0.5) < 0.09; }
+        col = rad < (fore ? 11 : 7) ? pal.deep : rad < (fore ? 27 : 19) ? pal.main : pal.hot;
+        if (vein) col = pal.vein;
+        if (fore) {
+          const gd = Math.hypot(axS - 0.68 * R, dyS + 0.29 * R);
+          if (gd < 6.2) col = gd < 2.8 ? pal.light : pal.gold; else if (gd < 7.2) col = pal.vein;
+          const gd2 = Math.hypot(axS - 0.47 * R, dyS - 0.04 * R);
+          if (gd2 < 2.6) col = pal.gold;
+        } else {
+          const gd = Math.hypot(axS - 0.38 * R, dyS - 0.41 * R);
+          if (gd < 5.4) col = gd < 2.3 ? pal.spot : pal.gold; else if (gd < 6.4) col = pal.vein;
+        }
+        if (!vein && dyS < -0.36 * R && ((xx * 3 + y * 5 + f) % 19 === 0)) col = pal.light;
+      }
+      PX(x, xx, y, 1, 1, col);
+    }
+    // antennae
+    for (let sgn = -1; sgn <= 1; sgn += 2) {
+      for (let i = 0; i <= 16; i++) {
+        const t = i / 16, axp = cx + sgn * (2 + 9 * t * t + 1.5 * t), ayp = cy - 23 - 20 * t;
+        PX(x, Math.round(axp), Math.round(ayp), 1, 1, pal.o);
+        if (i === 15 || i === 16) PX(x, Math.round(axp), Math.round(ayp), 2, 2, pal.gold);
+      }
+    }
+    // body: head, thorax, segmented abdomen
+    disc(x, cx, cy - 20, 6.2, pal.o); ellip(x, cx, cy - 8, 8.2, 11.5, pal.o);
+    for (let yy = cy + 1; yy <= cy + 33; yy++) {
+      const t = (yy - cy - 1) / 32, w = lerp(7.0, 1.2, Math.pow(t, 0.82));
+      PX(x, Math.round(cx - w - 1), yy, Math.round(w * 2 + 2), 1, pal.o);
+    }
+    disc(x, cx, cy - 20, 5.1, pal.body); ellip(x, cx, cy - 8, 7.0, 10.4, pal.body);
+    ellip(x, cx - 2, cy - 10, 2.6, 5.6, pal.bodyHi);
+    for (let yy = cy + 2; yy <= cy + 32; yy++) {
+      const t = (yy - cy - 1) / 32, w = lerp(6.0, 0.9, Math.pow(t, 0.82));
+      PX(x, Math.round(cx - w), yy, Math.round(w * 2 + 1), 1, pal.body);
+      if ((yy - cy) % 6 === 2) PX(x, Math.round(cx - w + 1), yy, Math.round(w * 2 - 1), 1, pal.bodyGold);
+      else if ((yy - cy) % 6 === 4 && w > 2) PX(x, Math.round(cx - w * 0.4), yy, Math.round(w * 0.8), 1, pal.bodyHi);
+    }
+    PX(x, cx - 3, cy - 22, 1, 1, pal.spot); PX(x, cx + 2, cy - 22, 1, 1, pal.spot);
+    frames.push(c);
+  }
+  return { frames, W, H, cx, cy };
+}
+
+const FLOWER_PALS = [
+  { pd: '#a82f58', p: '#ff6f9c', pl: '#ffc2d6', cd: '#b9741a', c: '#ffd35c', cl: '#fff2b0', ld: '#245a3a', l: '#3f8a4d', ll: '#6fb765' },
+  { pd: '#a8651b', p: '#ffb52e', pl: '#ffe28a', cd: '#9c4d16', c: '#ffdf6b', cl: '#fff6c4', ld: '#245a32', l: '#3f8545', ll: '#72b35b' },
+  { pd: '#5a3aa6', p: '#a987ff', pl: '#dcc8ff', cd: '#a36a1b', c: '#ffd66b', cl: '#fff3bd', ld: '#244f3e', l: '#3d7d55', ll: '#6eaf72' },
+  { pd: '#a3917a', p: '#fff4e2', pl: '#ffffff', cd: '#c28a1c', c: '#ffd45a', cl: '#fff3b0', ld: '#265a3a', l: '#42864a', ll: '#79b863' },
+  { pd: '#a33c21', p: '#ff7d4d', pl: '#ffc69a', cd: '#8f3f16', c: '#ffd166', cl: '#fff0b8', ld: '#245634', l: '#3e8146', ll: '#6fb05c' },
+  { pd: '#2c62a1', p: '#5fb6ff', pl: '#b9e2ff', cd: '#b17719', c: '#ffe06e', cl: '#fff7c9', ld: '#214f3d', l: '#387c55', ll: '#67ac76' }
+];
+/* --- 3g. Side-view flowers, ferns and frog for the depth camera ------------ */
+function buildFlowerSide(pal, variant) {
+  const [c, x] = makeCanvas(26, 35), bx = 13 + [-1, 1, 0, -1, 1, 0][variant % 6], by = 10;
+  // stem
+  for (let yy = 33; yy >= by + 4; yy--) {
+    const t = (33 - yy) / (33 - by - 4), sx = Math.round(lerp(13, bx, Math.pow(t, 1.6)));
+    PX(x, sx, yy, 1, 1, pal.l); PX(x, sx + 1, yy, 1, 1, pal.ld);
+  }
+  // leaves
+  const dirs = variant % 2 === 0 ? [-1, 1, -1] : [1, -1, 1];
+  for (let i = 0; i < 2; i++) {
+    const ly = 25 - i * 6, dir = dirs[i], s0x = Math.round(lerp(13, bx, 0.25 + i * 0.2)), ex = s0x + dir * (7 - i), ey = ly - 3 - i;
+    stamp(x, s0x, ly, ex, ey, 4, pal.ld); stamp(x, s0x, ly, ex, ey, 2, pal.l); PX(x, ex, ey, 2, 1, pal.ll);
+  }
+  // bloom
+  const off = variant * 0.33, R = 4.3;
+  for (let pass = 0; pass < 3; pass++) for (let i = 0; i < 5; i++) {
+    const a = off + i * TAU / 5 - Math.PI / 2, px = bx + Math.cos(a) * R, py = by + Math.sin(a) * R;
+    if (pass === 0) disc(x, px, py, 4.0, pal.pd);
+    else if (pass === 1) disc(x, px, py, 3.1, pal.p);
+    else disc(x, px - 0.9, py - 0.9, 1.5, pal.pl);
+  }
+  disc(x, bx, by, 3.1, pal.cd); disc(x, bx, by, 2.3, pal.c); disc(x, bx - 0.7, by - 0.7, 1.1, pal.cl);
+  PX(x, bx + 1, by + 1, 1, 1, pal.cd);
+  return { img: c, ax: 13, baseY: 34, w: 26, h: 35, sway: 1.5, maxScale: 2.5 };
+}
+function buildFern(seed) {
+  const rng = mulberry32(seed), [c, x] = makeCanvas(46, 32), bx = 23, by = 31;
+  const cols = ['#1d4630', '#2c633c', '#448649', '#69a658', '#93c56c'];
+  const n = 6 + Math.floor(rng() * 3);
+  for (let i = 0; i < n; i++) {
+    const dir = i % 2 === 0 ? -1 : 1, spread = (i + 1) / (n + 1);
+    const ang = -Math.PI / 2 + dir * (0.25 + spread * 1.05), len = 13 + rng() * 12 + (1 - spread) * 5;
+    const droop = 0.35 + rng() * 0.3;
+    let px = bx, py = by;
+    for (let s = 1; s <= len; s++) {
+      const t = s / len, a = ang + dir * droop * t * t;
+      px += Math.cos(a); py += Math.sin(a);
+      const col = cols[Math.min(4, 1 + Math.floor(t * 3.2 + rng() * 0.8))];
+      PX(x, Math.round(px), Math.round(py), 1, 1, s < 3 ? cols[0] : cols[2]);
+      if (s > 2 && s % 2 === 0) {
+        const lw = Math.round(1 + t * 2.2), perp = a + Math.PI / 2;
+        for (let q = 1; q <= lw; q++) {
+          PX(x, Math.round(px + Math.cos(perp) * q), Math.round(py + Math.sin(perp) * q - q * 0.25), 1, 1, col);
+          PX(x, Math.round(px - Math.cos(perp) * q), Math.round(py - Math.sin(perp) * q - q * 0.25), 1, 1, col);
+        }
+      }
+    }
+    PX(x, Math.round(px), Math.round(py), 1, 1, cols[4]);
+  }
+  return { img: c, ax: 23, baseY: 31, w: 46, h: 32, sway: 0.9, maxScale: 2.5 };
+}
+function buildFrogSide(tense) {
+  const [c, x] = makeCanvas(54, 42), bx = 27, by = 39;
+  const OL = '#123024', DK = '#255436', MD = '#46883f', LT = '#6aac50', HI = '#9bcf67', TH = '#c7dc80';
+  // hind legs
+  ellip(x, 9, 31, 7, 8.5, OL); ellip(x, 9, 31, 5.8, 7.2, DK); ellip(x, 45, 31, 7, 8.5, OL); ellip(x, 45, 31, 5.8, 7.2, DK);
+  PX(x, 3, 37, 8, 3, MD); PX(x, 43, 37, 8, 3, MD); PX(x, 3, 39, 12, 1, OL); PX(x, 39, 39, 12, 1, OL);
+  // body
+  ellip(x, bx, 26, 17, 12.5, OL); ellip(x, bx, 26, 15.6, 11.2, MD);
+  ellip(x, bx - 1, 22, 10.5, 5.4, LT); ellip(x, bx - 3, 20, 6.5, 2.8, HI);
+  ellip(x, bx, tense ? 29.5 : 31, 11, tense ? 7.4 : 5.6, tense ? '#e2eb98' : TH);
+  PX(x, 15, 24, 3, 2, DK); PX(x, 36, 25, 3, 2, DK); PX(x, 22, 20, 2, 2, DK); PX(x, 33, 19, 2, 1, DK); PX(x, 12, 30, 2, 3, DK);
+  // front legs
+  for (let sg = -1; sg <= 1; sg += 2) {
+    const ax0 = bx + sg * 10;
+    stamp(x, ax0, 30, ax0 + sg * 2, by - 1, 4, OL); stamp(x, ax0, 30, ax0 + sg * 2, by - 1, 2, MD);
+    PX(x, ax0 + sg * 2 - 3, by - 2, 6, 3, OL); PX(x, ax0 + sg * 2 - 2, by - 2, 4, 2, LT);
+  }
+  // head
+  ellip(x, bx, 14, 14.5, 8.5, OL); ellip(x, bx, 14, 13.2, 7.2, MD); ellip(x, bx - 1, 10.5, 8, 3.0, LT);
+  // eyes
+  for (let sg = -1; sg <= 1; sg += 2) {
+    const ex = bx + sg * 8.6, ey = 10;
+    disc(x, ex, ey, 6.3, OL); disc(x, ex, ey, 5.0, LT); disc(x, ex, ey, 3.9, tense ? '#ffe45c' : '#dfd076');
+    PX(x, ex - 1, ey - 2, 2, 5, '#152018'); PX(x, ex - 2, ey - 2, 1, 2, '#fff8dc');
+  }
+  // mouth
+  if (tense) {
+    ellip(x, bx, 21.5, 7.5, 3.1, OL); ellip(x, bx, 21.8, 6.2, 2.2, '#4e1c2c');
+    PX(x, bx - 3, 21, 6, 2, '#c23f60'); PX(x, bx - 2, 21, 4, 1, '#ff9ab2');
+    PX(x, bx - 10, 7, 5, 2, OL); PX(x, bx + 5, 7, 5, 2, OL); // furrowed brows
+  } else {
+    stamp(x, bx - 11, 18, bx - 4, 22, 1, OL); stamp(x, bx - 4, 22, bx + 4, 22, 1, OL); stamp(x, bx + 4, 22, bx + 11, 18, 1, OL);
+    PX(x, bx - 6, 21, 1, 1, DK); PX(x, bx + 5, 21, 1, 1, DK);
+  }
+  return { img: c, ax: 27, baseY: 40, w: 54, h: 42 };
+}
+
+/* --- 3h. Tall side-view trees with low, landable branch stubs ------------- */
+const TREE_SIDE_STYLES = [
+  { edge: '#122e24', deep: '#1a4132', dark: '#245639', mid: '#367446', light: '#549455', hi: '#7fb662', warm: '#b2d37a', trunkD: '#2f2119', trunk: '#573d2a', trunkL: '#83603c', trunkHi: '#ae8554', moss: '#4b7b41', mossHi: '#79a85a' },
+  { edge: '#10322e', deep: '#18463f', dark: '#21594c', mid: '#2f7660', light: '#4b9874', hi: '#78bc8c', warm: '#a8d7a2', trunkD: '#2c2520', trunk: '#514238', trunkL: '#7a6650', trunkHi: '#a28a66', moss: '#4d7c55', mossHi: '#7eab70' },
+  { edge: '#28391f', deep: '#3a5228', dark: '#4e6f32', mid: '#6a8d3d', light: '#90a848', hi: '#b9c15b', warm: '#e2c86a', trunkD: '#33231a', trunk: '#5f412b', trunkL: '#8c6540', trunkHi: '#b58c57', moss: '#5c7c3d', mossHi: '#8cab59' },
+  { edge: '#26412a', deep: '#375d32', dark: '#4e7e3e', mid: '#6d9c48', light: '#93b559', hi: '#bcd170', warm: '#e6e28d', trunkD: '#4a433a', trunk: '#b3a891', trunkL: '#ddd5c1', trunkHi: '#f1ead8', moss: '#6e9a58', mossHi: '#98c078' },
+  { edge: '#0f302b', deep: '#18453d', dark: '#235e50', mid: '#337a65', light: '#50977a', hi: '#79b890', warm: '#a5d5a2', trunkD: '#2b211b', trunk: '#4f3c2f', trunkL: '#766049', trunkHi: '#9e8363', moss: '#47765a', mossHi: '#73a67c' }
+];
+const TREE_SIDE_VARIANTS = [
+  { tips: [{ dx: -32, h: 28 }, { dx: 32, h: 34 }, { dx: -22, h: 40 }], lobeShift: [[0, 0]], seed: 11 },
+  { tips: [{ dx: 33, h: 29 }, { dx: -31, h: 36 }], lobeShift: [[-6, 4], [8, -3]], seed: 23 },
+  { tips: [{ dx: -34, h: 32 }, { dx: 30, h: 26 }, { dx: 24, h: 38 }], lobeShift: [[4, 5], [-4, -4]], seed: 37 }
+];
+const TREE_SW = 200, TREE_SH = 256, TREE_AX = 100, TREE_AY = 252, TREE_WH = 250;
+function buildTreeSide(styleIdx, variantIdx) {
+  const st = TREE_SIDE_STYLES[styleIdx], va = TREE_SIDE_VARIANTS[variantIdx], rng = mulberry32(1000 + styleIdx * 53 + va.seed);
+  const [c, x] = makeCanvas(TREE_SW, TREE_SH);
+  const BX = TREE_AX, BY = TREE_AY;
+  // lobes [cx, cy, r]
+  const baseLobes = [[0, 60, 44], [-36, 76, 32], [36, 74, 34], [-22, 38, 28], [22, 37, 30], [-56, 100, 24], [56, 100, 26], [-4, 102, 27], [-42, 54, 26], [42, 53, 25]];
+  const LSX = [1, 0.86, 1.16][variantIdx], LSY = [1, 1.10, 0.92][variantIdx], LSR = [1, 1.03, 0.95][variantIdx];
+  const lobes = baseLobes.map((l, i) => {
+    const sh = va.lobeShift[i % va.lobeShift.length];
+    return [BX + l[0] * LSX + sh[0] + (rng() - 0.5) * 8, 60 + (l[1] - 60) * LSY + sh[1] + (rng() - 0.5) * 8, l[2] * LSR + (rng() - 0.5) * 5];
+  });
+  // ---- back foliage (for volume; darker, shifted down-right)
+  const backLobes = lobes.map(l => [l[0] + 8, l[1] + 9, l[2] * 0.94]);
+  const mw = TREE_SW, mh = 160, backMask = new Uint8Array(mw * mh), mask = new Uint8Array(mw * mh);
+  for (let y = 0; y < mh; y++) for (let xx = 0; xx < mw; xx++) {
+    for (let k = 0; k < backLobes.length; k++) { const l = backLobes[k], dx = (xx - l[0]) / l[2], dy = (y - l[1]) / l[2]; if (dx * dx + dy * dy <= 1.02 + (hash2(xx + 3, y + 7) - 0.5) * 0.08) { backMask[y * mw + xx] = 1; break; } }
+    for (let k = 0; k < lobes.length; k++) { const l = lobes[k], dx = (xx - l[0]) / l[2], dy = (y - l[1]) / l[2]; if (dx * dx + dy * dy <= 1.03 + (hash2(xx + va.seed, y) - 0.5) * 0.10) { mask[y * mw + xx] = 1; break; } }
+  }
+  // fill back foliage with simple shade
+  for (let y = 0; y < mh; y++) for (let xx = 0; xx < mw; xx++) {
+    const i = y * mw + xx; if (!backMask[i]) continue;
+    const n = hash2(xx * 3 + 5, y * 3 + va.seed) - 0.5;
+    PX(x, xx, y, 1, 1, n > 0.12 ? st.dark : n < -0.28 ? st.deep : st.deep);
+  }
+  function drawLeafColumn(xx, y) {
+    // inner helper unused
+  }
+  // ---- trunk + roots
+  const trunkTop = 96;
+  for (let y = trunkTop; y <= BY; y++) {
+    const tt = clamp((y - trunkTop) / (BY - trunkTop), 0, 1);
+    let hw = 6.0 + 6.5 * Math.pow(tt, 1.15);
+    if (y > BY - 16) hw += (y - (BY - 16)) * 1.05; // root flare
+    const x0 = Math.round(BX - hw), x1 = Math.round(BX + hw);
+    for (let xx = x0 - 1; xx <= x1 + 1; xx++) {
+      const u = (xx - BX) / (hw + 1), hs = hash2(xx * 2 + 9, y * 2 + styleIdx);
+      let col;
+      if (xx === x0 - 1 || xx === x1 + 1) col = st.edge;
+      else {
+        if (styleIdx === 3) col = u < -0.45 ? st.trunkHi : u < 0.15 ? st.trunkL : u > 0.55 ? st.trunkD : st.trunk;
+        else col = u < -0.55 ? st.trunkHi : u < -0.1 ? st.trunkL : u > 0.5 ? st.trunkD : st.trunk;
+        if (hs > 0.86) col = st.trunkD; else if (hs < 0.10) col = st.trunkL;
+        // vertical bark furrows
+        if (((xx + styleIdx * 3) % 7 === 0) && hs > 0.35) col = st.trunkD;
+        // knots
+        if (dist2(xx, y, BX - 2, BY - 62) < 10 || dist2(xx, y, BX + 3, BY - 30) < 6) col = st.trunkD;
+        if (dist2(xx, y, BX - 2, BY - 62) < 3) col = st.trunkL;
+      }
+      PX(x, xx, y, 1, 1, col);
+    }
+  }
+  // root feet splay
+  for (let sg = -1; sg <= 1; sg += 2) {
+    stamp(x, BX + sg * 10, BY - 12, BX + sg * 23, BY - 1, 7, st.edge);
+    stamp(x, BX + sg * 10, BY - 12, BX + sg * 22, BY - 2, 5, st.trunk);
+    stamp(x, BX + sg * 10, BY - 14, BX + sg * 21, BY - 5, 2, st.trunkL);
+    PX(x, BX + sg * 24, BY - 1, 2, 2, st.edge);
+  }
+  // moss climbing the base
+  for (let i = 0; i < 26; i++) {
+    const my = BY - 4 - Math.floor(rng() * rng() * 34), mtt = clamp((my - trunkTop) / (BY - trunkTop), 0, 1), mhw = 6.0 + 6.5 * Math.pow(mtt, 1.15) + (my > BY - 16 ? (my - (BY - 16)) * 1.05 : 0);
+    const side = rng() < 0.65 ? -1 : 1, mxx = Math.round(BX + side * (rng() * mhw * 0.95));
+    PX(x, mxx, my, 2 + Math.floor(rng() * 3), 1 + Math.floor(rng() * 2), rng() < 0.3 ? st.mossHi : st.moss);
+  }
+  // ---- landable low branches
+  for (const tp of va.tips) {
+    const tx = BX + tp.dx, ty = BY - tp.h, sg = Math.sign(tp.dx);
+    const sx0 = BX + sg * 5, sy0 = ty + 9;
+    stamp(x, sx0, sy0, tx, ty, 6, st.edge); stamp(x, sx0, sy0, tx, ty, 4, st.trunk); stamp(x, sx0 - 1, sy0 - 1, tx - 1, ty - 1, 1, st.trunkL);
+    disc(x, tx, ty, 3.8, st.edge); disc(x, tx, ty, 2.8, st.trunk); disc(x, tx - 0.7, ty - 0.7, 1.2, st.trunkHi);
+    // tiny leaf sprig near the branch tip
+    PX(x, tx - sg * 6, ty - 3, 3, 2, st.dark); PX(x, tx - sg * 5, ty - 4, 2, 1, st.light); PX(x, tx - sg * 2, ty + 3, 2, 1, st.mid);
+  }
+  // ---- front foliage
+  for (let y = 0; y < mh; y++) for (let xx = 0; xx < mw; xx++) {
+    const i = y * mw + xx; if (!mask[i]) continue;
+    const edge = xx === 0 || y === 0 || xx === mw - 1 || y === mh - 1 || !mask[i - 1] || !mask[i + 1] || !mask[i - mw] || !mask[i + mw];
+    if (edge) { PX(x, xx, y, 1, 1, st.edge); continue; }
+    const lx = (xx - BX) / 92, ly = (y - 68) / 62;
+    const n = hash2(xx * 3 + va.seed, y * 3 - styleIdx) - 0.5, wave = Math.sin(xx * 0.17 + styleIdx) * Math.cos(y * 0.15 + va.seed) * 0.14;
+    const l = -lx * 0.58 - ly * 0.88 + n * 0.38 + wave;
+    let col = l > 0.68 ? st.warm : l > 0.46 ? st.hi : l > 0.2 ? st.light : l > -0.04 ? st.mid : l > -0.3 ? st.dark : st.deep;
+    if (col === st.light && hash2(xx - 5, y + 11 + va.seed) > 0.95) col = st.hi;
+    else if (col === st.mid && hash2(xx + 13, y + 5 + va.seed) > 0.96) col = st.dark;
+    else if (col === st.hi && hash2(xx + 7, y - 3 + va.seed) > 0.93) col = st.warm;
+    PX(x, xx, y, 1, 1, col);
+  }
+  // painterly leaf clusters + dangling sprigs
+  for (let li = 0; li < lobes.length; li++) {
+    const l = lobes[li], n = 3 + Math.floor(rng() * 3);
+    for (let i = 0; i < n; i++) {
+      const sx = Math.round(l[0] - l[2] * 0.34 + (rng() - 0.5) * l[2] * 0.8), sy = Math.round(l[1] - l[2] * 0.42 + (rng() - 0.5) * l[2] * 0.55);
+      if (sx < 1 || sy < 1 || sx > mw - 4 || sy > mh - 3 || !mask[sy * mw + sx]) continue;
+      PX(x, sx, sy, 3, 1, st.hi); PX(x, sx + 3, sy + 1, 1, 1, st.warm); PX(x, sx + 1, sy + 1, 2, 1, st.light);
+    }
+    if (rng() < 0.55) {
+      const sx = Math.round(l[0] + (rng() - 0.5) * l[2] * 0.9), sy0 = Math.round(l[1] + l[2] * 0.92);
+      const len = 3 + Math.floor(rng() * 5);
+      for (let k = 0; k < len; k++) if (sy0 + k < mh && sx > 0 && sx < mw) PX(x, sx, sy0 + k, 1, 1, k > len - 3 ? st.light : st.dark);
+    }
+  }
+  return { img: c, ax: TREE_AX, baseY: TREE_AY, w: TREE_SW, h: TREE_SH, worldH: TREE_WH, tips: va.tips.map(t => ({ dx: t.dx, dz: 2, h: t.h })) };
+}
+
+/* ============================== 4. WORLD GEN ============================== */
+const SPR = {};
+let worldCanvas, wctx, WORLD_TEX = null;
+let trees = [], flowers = [], perches = [], bushes = [], rocks = [], reeds = [], lilies = [], ferns = [], glints = [], rings = [], fireflyHomes = [];
+let startPerch = null;
+
+function pondEdge(a) {
+  return 1 + 0.075 * Math.sin(3 * a + 0.7) + 0.045 * Math.sin(5 * a + 1.9) + 0.025 * Math.sin(8 * a + 0.2);
+}
+function pondNorm(x, y) {
+  const dx = (x - POND.x) / POND.rx, dy = (y - POND.y) / POND.ry;
+  return Math.sqrt(dx * dx + dy * dy) / pondEdge(Math.atan2(dy, dx));
+}
+function pondPoint(a, scale) {
+  const e = pondEdge(a) * scale;
+  return [POND.x + POND.rx * e * Math.cos(a), POND.y + POND.ry * e * Math.sin(a)];
+}
+const PATH_NK = PATH_ANGLES.length;
+function pathCenter(k, r) { return PATH_ANGLES[k] + 0.17 * Math.sin(r * 0.0042 + k * 1.9) + 0.06 * Math.sin(r * 0.011 + k * 2.3); }
+function pathHalfW(k, r) { return 11 + 5 * Math.sin(r * 0.008 + k * 1.3); }
+function pathDist(x, y) {
+  const dx = x - POND.x, dy = y - POND.y, r = Math.hypot(dx, dy);
+  if (r < 295) return 999;
+  const a = Math.atan2(dy, dx); let best = 999;
+  for (let k = 0; k < PATH_NK; k++) {
+    const d = Math.abs(wrapAngle(a - pathCenter(k, r))) * r, w = pathHalfW(k, r);
+    if (d - w < best) best = d - w;
+  }
+  return best; // <= 0 means on the dirt path
+}
+function pathHit(x, y, margin) { return pathDist(x, y) < margin; }
+
+function buildFarLayer(seed, W, H, count, pal, big) {
+  const [c, x] = makeCanvas(W, H), rng = mulberry32(seed);
+  const wrapEllip = (cx, cy, rx, ry, col) => { for (const ox of [-W, 0, W]) { if (cx + ox + rx < 0 || cx + ox - rx > W) continue; ellip(x, cx + ox, cy, rx, ry, col); } };
+  const wrapRect = (rx, ry, rw, rh, col) => { x.fillStyle = col; for (const ox of [-W, 0, W]) x.fillRect(Math.round(rx + ox), Math.round(ry), rw, rh); };
+  // trunks
+  for (let i = 0; i < count; i++) {
+    const tx = rng() * W, depthF = big ? 0.72 + rng() * 0.26 : 0.66 + rng() * 0.3;
+    const th = Math.floor(H * depthF), tw = Math.floor((big ? 5 : 3) + rng() * (big ? 5 : 3)), top = H - th;
+    wrapRect(tx - tw / 2, top, tw, th, pal.trunk);
+    wrapRect(tx - tw / 2, top, Math.max(1, Math.floor(tw * 0.32)), th, pal.trunkL);
+    // a few limbs
+    for (let b = 0; b < 2; b++) { const by = top + 4 + rng() * th * 0.32, dir = rng() < 0.5 ? -1 : 1, len = 8 + rng() * 16; stamp(x, tx, by, tx + dir * len, by - len * 0.45, 3, pal.trunk); }
+  }
+  // canopy masses
+  const clusters = [];
+  for (let i = 0; i < count; i++) clusters.push({ cx: rng() * W, cy: H * (big ? 0.16 : 0.22) + rng() * H * 0.34, r: (big ? 15 : 10) + rng() * (big ? 19 : 11) });
+  clusters.sort((a, b) => a.cy - b.cy);
+  for (const cl of clusters) {
+    wrapEllip(cl.cx + 3, cl.cy + 4, cl.r * 1.04, cl.r * 0.74, pal.dark);
+    wrapEllip(cl.cx - cl.r * 0.28, cl.cy, cl.r * 0.8, cl.r * 0.62, pal.main);
+    wrapEllip(cl.cx - cl.r * 0.42, cl.cy - cl.r * 0.26, cl.r * 0.48, cl.r * 0.38, pal.light);
+    for (let k = 0; k < 5; k++) {
+      const lx = cl.cx - cl.r * 0.55 + rng() * cl.r * 0.8, ly = cl.cy - cl.r * 0.45 + rng() * cl.r * 0.45;
+      wrapEllip(lx, ly, 3 + rng() * 5, 2 + rng() * 2, k % 2 ? pal.light : pal.accent);
+    }
+    // ragged hanging leaves
+    for (let k = 0; k < 6; k++) { const lx = cl.cx - cl.r * 0.8 + rng() * cl.r * 1.6, ly = cl.cy + cl.r * 0.5; wrapRect(lx, ly, 2 + Math.floor(rng() * 3), 2 + Math.floor(rng() * 4), k % 3 === 0 ? pal.main : pal.dark); }
+  }
+  return c;
+}
+function buildAllSprites() {
+  SPR.player = buildHeroButterfly(HERO_PAL);
+  SPR.ai = PAL_AI.map(p => buildButterfly(p, 1));
+  SPR.frogIdle = Object.assign(buildFrogSide(false), { maxScale: 2.5 }); SPR.frogTense = Object.assign(buildFrogSide(true), { maxScale: 2.5 });
+  SPR.flowers = FLOWER_PALS.map((p, i) => buildFlowerSide(p, i));
+  SPR.trees = []; for (let s = 0; s < 5; s++) for (let v = 0; v < 3; v++) SPR.trees.push(buildTreeSide(s, v));
+  SPR.bushes = [buildBush(51), buildBush(77), buildBush(93), buildBush(121)].map(img => ({ img, ax: 19, baseY: 28, w: 38, h: 28, sway: 0, maxScale: 2.8 }));
+  SPR.rocks = [buildRock(11), buildRock(23), buildRock(37)].map(img => ({ img, ax: 12, baseY: 18, w: 24, h: 18, sway: 0, maxScale: 3.1 }));
+  SPR.lilies = []; for (let i = 0; i < 12; i++) SPR.lilies.push(buildLily(200 + i * 7, i % 4 === 0));
+  SPR.reeds = [buildReeds(5), buildReeds(19), buildReeds(41)].map(img => ({ img, ax: 13, baseY: 24, w: 26, h: 24, sway: 1.2, maxScale: 2.8 }));
+  SPR.ferns = [buildFern(3), buildFern(17), buildFern(41), buildFern(59), buildFern(83)];
+  SPR.far = buildFarLayer(314, 1024, 126, 46, { main: '#6f8a74', light: '#89a28a', dark: '#5b7763', accent: '#9cb495', trunk: '#69806f', trunkL: '#7c9280' }, false);
+  SPR.mid = buildFarLayer(271, 1024, 164, 28, { main: '#3f6049', light: '#577b5c', dark: '#314f3d', accent: '#6c8f68', trunk: '#3b5541', trunkL: '#4c6650' }, true);
+}
+
+/* --- 4a. Pixel-by-pixel terrain ------------------------------------------- */
+function generateTerrain() {
+  [worldCanvas, wctx] = makeCanvas(WORLD, WORLD);
+  const img = wctx.createImageData(WORLD, WORLD), data = img.data;
+  const rng = mulberry32(90210);
+  const NA = valueNoise(13, rng), NB = valueNoise(47, rng), NC = valueNoise(131, rng);
+  const GR = [[50, 86, 48], [63, 103, 53], [79, 121, 59], [99, 139, 65], [123, 155, 75]];
+  const DR = [[97, 73, 48], [122, 92, 58], [148, 114, 72], [172, 139, 92]];
+  const SD = [[134, 122, 94], [166, 148, 108], [197, 176, 128], [214, 195, 146]];
+  const WT = [[22, 62, 90], [28, 92, 118], [40, 124, 140], [62, 156, 162], [100, 188, 174]];
+  const FOAM = [168, 224, 202];
+  // radial lookup tables for the four winding dirt paths (avoids trig per pixel)
+  const PR = 1750, pathA = [], pathW = [];
+  for (let k = 0; k < PATH_NK; k++) {
+    const aa = new Float32Array(PR), ww = new Float32Array(PR);
+    for (let r = 0; r < PR; r++) { aa[r] = PATH_ANGLES[k] + 0.17 * Math.sin(r * 0.0042 + k * 1.9) + 0.06 * Math.sin(r * 0.011 + k * 2.3); ww[r] = 11 + 5 * Math.sin(r * 0.008 + k * 1.3); }
+    pathA.push(aa); pathW.push(ww);
+  }
+  let o = 0;
+  for (let y = 0; y < WORLD; y++) {
+    const v = y / WORLD, dyw = y - POND.y, dyn = dyw / POND.ry;
+    for (let x = 0; x < WORLD; x++, o += 4) {
+      const u = x / WORLD, hs = hash2(x, y), dxw = x - POND.x;
+      const rw = Math.sqrt(dxw * dxw + dyw * dyw);
+      let d = 99, ang = 0, r, g, b;
+      if (rw < 540) {
+        const dxn = dxw / POND.rx;
+        ang = Math.atan2(dyn, dxn);
+        d = Math.sqrt(dxn * dxn + dyn * dyn) / pondEdge(ang) + (hs - 0.5) * 0.028;
+      }
+      if (d < 1.0) {
+        // water: layered depth with pixel dither at boundaries
+        const nd = sampleNoise(NB, u, v) * 0.24 + hs * 0.05;
+        const dd = d + nd * 0.16;
+        let c;
+        if (dd < 0.44) c = WT[0]; else if (dd < 0.67) c = WT[1]; else if (dd < 0.86) c = WT[2]; else if (dd < 0.95) c = WT[3]; else c = WT[4];
+        r = c[0]; g = c[1]; b = c[2];
+        if (d > 0.972 && (hs > 0.42 || d > 0.987)) { r = FOAM[0]; g = FOAM[1]; b = FOAM[2]; }
+        else if (hs > 0.988) { r += 22; g += 26; b += 22; }
+        else if (hs < 0.012) { r -= 7; g -= 9; b -= 8; }
+      } else if (d < 1.03) {
+        // wet shoreline
+        const c = SD[0]; r = c[0] + (hs > 0.6 ? 8 : -6); g = c[1] + (hs > 0.6 ? 6 : -5); b = c[2] + (hs > 0.65 ? 3 : -5);
+      } else if (d < 1.09 + (hs - 0.5) * 0.022) {
+        // pebbly sand bank
+        const nn = sampleNoise(NC, u, v) * 0.7 + hs * 0.3;
+        const c = nn > 0.68 ? SD[3] : nn > 0.48 ? SD[2] : nn > 0.3 ? SD[1] : SD[0];
+        r = c[0]; g = c[1]; b = c[2];
+      } else {
+        // grass meadow
+        let nA = sampleNoise(NA, u, v), nB = sampleNoise(NB, u, v), nC = sampleNoise(NC, u, v);
+        let val = nA * 0.5 + nB * 0.3 + nC * 0.2 + (hs - 0.5) * 0.055;
+        const c = val < 0.375 ? GR[0] : val < 0.455 ? GR[1] : val < 0.56 ? GR[2] : val < 0.65 ? GR[3] : GR[4];
+        r = c[0]; g = c[1]; b = c[2];
+        // warm/cool drift
+        const warm = (sampleNoise(NA, 1 - u, v) - 0.5) * 16;
+        r += warm; b -= warm * 0.5;
+        if (hs > 0.992) { r += 7; g += 7; b += 3; } else if (hs < 0.008) { r -= 6; g -= 5; b -= 3; }
+        // dirt paths
+        if (rw > 300) {
+          const ri = rw < PR ? rw | 0 : PR - 1;
+          let best = 999, bestW = 1;
+          for (let k = 0; k < PATH_NK; k++) {
+            let da = ang - pathA[k][ri]; da -= Math.floor((da + Math.PI) / TAU) * TAU;
+            const q = Math.abs(da) * rw - pathW[k][ri]; if (q < best) { best = q; bestW = pathW[k][ri]; }
+          }
+          best += (hash2(x >> 1, y >> 1) - 0.5) * 7 + (hs - 0.5) * 3;
+          if (best < 0) {
+            const nd = sampleNoise(NB, u * 1.7, v * 1.7) * 0.55 + sampleNoise(NC, u, v) * 0.25 + hs * 0.2;
+            const c2 = nd > 0.68 ? DR[3] : nd > 0.5 ? DR[2] : nd > 0.33 ? DR[1] : DR[0];
+            r = c2[0]; g = c2[1]; b = c2[2];
+            if (best > -3) { r -= 12; g -= 10; b -= 7; }
+          }
+        }
+      }
+      data[o] = r; data[o + 1] = g; data[o + 2] = b; data[o + 3] = 255;
+    }
+  }
+  wctx.putImageData(img, 0, 0);
+  WORLD_TEX = new Uint32Array(img.data.buffer);
+}
+
+/* --- 4b. Placement --------------------------------------------------------- */
+function addFlower(x, y, variant) {
+  const f = { x, y, variant, phase: Math.random() * TAU };
+  flowers.push(f);
+  const p = { x, y, h: 21, type: 'flower', owner: null, ref: f, id: perches.length };
+  perches.push(p); f.perch = p; return f;
+}
+function treeNear(x, y, minD) { for (const t of trees) if (dist2(x, y, t.x, t.y) < minD * minD) return true; return false; }
+function flowerNear(x, y, minD) { for (const f of flowers) if (dist2(x, y, f.x, f.y) < minD * minD) return true; return false; }
+function fnear(x, y, minD) { for (const f of ferns) if (dist2(x, y, f.x, f.y) < minD * minD) return true; return false; }
+
+function placeWorld() {
+  const rng = mulberry32(77123);
+  trees = []; flowers = []; perches = []; bushes = []; rocks = []; reeds = []; lilies = []; ferns = []; glints = []; rings = []; fireflyHomes = [];
+  // start flower (the player begins resting here)
+  const sf = addFlower(START.x, START.y, 2); sf.phase = 0; startPerch = sf.perch;
+
+  // trees (tall side-view billboards with low, landable branch stubs)
+  let attempts = 0;
+  while (trees.length < 148 && attempts++ < 14000) {
+    const x = 90 + rng() * (WORLD - 180), y = 90 + rng() * (WORLD - 180);
+    const pmin = 1.36 + rng() * 0.34;
+    if (pondNorm(x, y) < pmin) continue;
+    if (pathHit(x, y, 33)) continue;
+    if (dist2(x, y, START.x, START.y) < 112 * 112) continue;
+    if (treeNear(x, y, 56)) continue;
+    const spr = SPR.trees[Math.floor(rng() * SPR.trees.length)];
+    const t = { x, y, spr, perches: [] };
+    for (const tp of spr.tips) {
+      const px = x + tp.dx, py = y + (tp.dz || 2);
+      if (pondNorm(px, py) < 1.1) continue;
+      const p = { x: px, y: py, h: tp.h, type: 'branch', owner: null, ref: t, id: perches.length };
+      perches.push(p); t.perches.push(p);
+    }
+    trees.push(t);
+  }
+
+  // flowers near the pond
+  let made = 0; attempts = 0;
+  while (made < 24 && attempts++ < 1500) {
+    const a = rng() * TAU, f = 1.24 + rng() * 0.42, e = pondEdge(a) * f;
+    const x = POND.x + POND.rx * e * Math.cos(a), y = POND.y + POND.ry * e * Math.sin(a);
+    if (pondNorm(x, y) < 1.15 || pathHit(x, y, 5) || flowerNear(x, y, 27) || treeNear(x, y, 58)) continue;
+    if (dist2(x, y, START.x, START.y) < 48 * 48) continue;
+    addFlower(x, y, Math.floor(rng() * 6)); made++;
+  }
+  // flowery glades
+  let glades = 0; attempts = 0;
+  while (glades < 8 && attempts++ < 600) {
+    const gx = 150 + rng() * (WORLD - 300), gy = 150 + rng() * (WORLD - 300);
+    if (pondNorm(gx, gy) < 1.6 || pathHit(gx, gy, 18) || treeNear(gx, gy, 55)) continue;
+    glades++;
+    const count = 4 + Math.floor(rng() * 3), baseV = Math.floor(rng() * 6);
+    for (let i = 0; i < count; i++) {
+      const a = rng() * TAU, rr = 10 + rng() * 58, x = gx + Math.cos(a) * rr, y = gy + Math.sin(a) * rr;
+      if (x < 40 || y < 40 || x > WORLD - 40 || y > WORLD - 40) continue;
+      if (pondNorm(x, y) < 1.16 || pathHit(x, y, 3) || flowerNear(x, y, 24) || treeNear(x, y, 55)) continue;
+      addFlower(x, y, rng() < 0.65 ? baseV : Math.floor(rng() * 6));
+    }
+  }
+  // scattered singles
+  made = 0; attempts = 0;
+  while (made < 14 && attempts++ < 900) {
+    const x = 70 + rng() * (WORLD - 140), y = 70 + rng() * (WORLD - 140);
+    if (pondNorm(x, y) < 1.2 || pathHit(x, y, 6) || flowerNear(x, y, 30) || treeNear(x, y, 58)) continue;
+    addFlower(x, y, Math.floor(rng() * 6)); made++;
+  }
+
+  // flowers lining the winding paths (the trail from the start flower toward the pond is especially lush)
+  made = 0; attempts = 0;
+  while (made < 46 && attempts++ < 1200) {
+    const k = made < 12 ? 2 : Math.floor(rng() * PATH_NK), r = 345 + rng() * 720;
+    const side = rng() < 0.5 ? -1 : 1, off = pathHalfW(k, r) + 5 + rng() * 12;
+    const ca = pathCenter(k, r) + side * off / r;
+    const x = POND.x + r * Math.cos(ca), y = POND.y + r * Math.sin(ca);
+    if (x < 40 || y < 40 || x > WORLD - 40 || y > WORLD - 40) continue;
+    if (pondNorm(x, y) < 1.16 || flowerNear(x, y, 20) || treeNear(x, y, 46)) continue;
+    addFlower(x, y, Math.floor(rng() * 6)); made++;
+  }
+  // ferns and undergrowth for foreground depth
+  attempts = 0;
+  while (ferns.length < 250 && attempts++ < 3200) {
+    const x = 40 + rng() * (WORLD - 80), y = 40 + rng() * (WORLD - 80);
+    if (pondNorm(x, y) < 1.115 || pathHit(x, y, -1) || flowerNear(x, y, 9)) continue;
+    if (dist2(x, y, START.x, START.y) < 24 * 24) continue;
+    let nearT = false; for (const t of trees) { if (dist2(x, y, t.x, t.y) < 17 * 17 && dist2(x, y, t.x, t.y) > 10 * 10) { nearT = true; break; } }
+    if (fnear(x, y, 15)) continue;
+    ferns.push({ x, y, spr: SPR.ferns[Math.floor(rng() * SPR.ferns.length)], phase: rng() * TAU });
+  }
+
+  // bushes
+  attempts = 0;
+  while (bushes.length < 48 && attempts++ < 1400) {
+    const x = 60 + rng() * (WORLD - 120), y = 60 + rng() * (WORLD - 120);
+    if (pondNorm(x, y) < 1.18 || pathHit(x, y, 9) || treeNear(x, y, 30) || flowerNear(x, y, 22)) continue;
+    if (dist2(x, y, START.x, START.y) < 50 * 50) continue;
+    let ok = true; for (const b of bushes) if (dist2(x, y, b.x, b.y) < 34 * 34) { ok = false; break; } if (!ok) continue;
+    bushes.push({ x, y, spr: SPR.bushes[Math.floor(rng() * SPR.bushes.length)] });
+  }
+  // rocks (extra along the bank)
+  attempts = 0;
+  while (rocks.length < 36 && attempts++ < 1000) {
+    let x, y;
+    if (rocks.length < 15) { const a = rng() * TAU, e = pondEdge(a) * (1.085 + rng() * 0.13); x = POND.x + POND.rx * e * Math.cos(a); y = POND.y + POND.ry * e * Math.sin(a); }
+    else { x = 60 + rng() * (WORLD - 120); y = 60 + rng() * (WORLD - 120); }
+    if (pondNorm(x, y) < 1.06 || pathHit(x, y, 2) || treeNear(x, y, 23) || flowerNear(x, y, 18)) continue;
+    let ok = true; for (const r of rocks) if (dist2(x, y, r.x, r.y) < 23 * 23) { ok = false; break; } if (!ok) continue;
+    rocks.push({ x, y, spr: SPR.rocks[Math.floor(rng() * SPR.rocks.length)] });
+  }
+  // reeds along the shoreline
+  attempts = 0;
+  while (reeds.length < 26 && attempts++ < 500) {
+    const a = rng() * TAU, e = pondEdge(a) * (1.055 + rng() * 0.035);
+    const x = POND.x + POND.rx * e * Math.cos(a), y = POND.y + POND.ry * e * Math.sin(a);
+    if (pathHit(x, y, 6)) continue;
+    let ok = true; for (const r of reeds) if (dist2(x, y, r.x, r.y) < 34 * 34) { ok = false; break; } if (!ok) continue;
+    reeds.push({ x, y, spr: SPR.reeds[Math.floor(rng() * SPR.reeds.length)] });
+  }
+  // lily pads
+  for (let i = 0; i < 14; i++) {
+    for (let tries = 0; tries < 30; tries++) {
+      const a = rng() * TAU, f = 0.15 + rng() * 0.68, e = pondEdge(a) * f;
+      const x = POND.x + POND.rx * e * Math.cos(a), y = POND.y + POND.ry * e * Math.sin(a);
+      if (pondNorm(x, y) > 0.86) continue;
+      let ok = true; for (const l of lilies) if (dist2(x, y, l.x, l.y) < 24 * 24) { ok = false; break; }
+      if (!ok) continue;
+      lilies.push({ x, y, spr: SPR.lilies[Math.floor(rng() * SPR.lilies.length)], phase: rng() * TAU }); break;
+    }
+  }
+  // water glints
+  for (let i = 0; i < 90; i++) {
+    const a = rng() * TAU, f = 0.12 + rng() * 0.82, e = pondEdge(a) * f;
+    glints.push({ x: POND.x + POND.rx * e * Math.cos(a), y: POND.y + POND.ry * e * Math.sin(a), len: 2 + Math.floor(rng() * 4), speed: 1.2 + rng() * 2.2, phase: rng() * TAU, drift: (rng() - 0.5) * 5 });
+  }
+  // ambient ripple rings
+  for (let i = 0; i < 6; i++) {
+    const a = rng() * TAU, f = 0.2 + rng() * 0.58, e = pondEdge(a) * f;
+    rings.push({ x: POND.x + POND.rx * e * Math.cos(a), y: POND.y + POND.ry * e * Math.sin(a), period: 5 + rng() * 3, phase: rng() * 8 });
+  }
+  // firefly homes
+  for (let i = 0; i < 260; i++) {
+    let x, y, tries = 0;
+    if (i < 90) {
+      const a = rng() * TAU, f = 1.12 + rng() * 0.75;
+      const e = pondEdge(a) * f; x = POND.x + POND.rx * e * Math.cos(a); y = POND.y + POND.ry * e * Math.sin(a);
+    } else { do { x = 100 + rng() * (WORLD - 200); y = 100 + rng() * (WORLD - 200); tries++; } while (pondNorm(x, y) < 1.1 && tries < 20); }
+    fireflyHomes.push({ x, y, r: 10 + rng() * 34, speed: 0.25 + rng() * 0.6, phase: rng() * TAU, rad: 1 + (rng() < 0.35 ? 1 : 0), tint: rng() });
+  }
+}
+
+/* Paint close-up details into the ground texture sampled by the perspective camera. */
+function bakeGroundTexture() {
+  generateTerrain(); // fresh terrain pixels in worldCanvas
+  const c = wctx, rng = mulberry32(882211);
+  const put = (x, y, w, h, col) => { c.fillStyle = col; c.fillRect(x | 0, y | 0, w, h); };
+  // floating leaves on the pond
+  for (let i = 0; i < 22; i++) {
+    const a = rng() * TAU, f = 0.14 + rng() * 0.74, e = pondEdge(a) * f;
+    const x = POND.x + POND.rx * e * Math.cos(a), y = POND.y + POND.ry * e * Math.sin(a);
+    if (pondNorm(x, y) > 0.93) continue;
+    put(x, y, 3, 1, rng() < 0.5 ? '#c98a3c' : '#7a9a45'); put(x + 1, y + 1, 1, 1, '#8b5a2a');
+  }
+  // dense grass tufts
+  const tuftCols = ['#3d7440', '#4f8a45', '#69a156', '#7fb562', '#8fbd6d', '#345f3c', '#5c994f'];
+  for (let i = 0; i < 5200; i++) {
+    const x = 12 + Math.floor(rng() * (WORLD - 24)), y = 12 + Math.floor(rng() * (WORLD - 24));
+    if (pondNorm(x, y) < 1.11) continue;
+    if (pathDist(x, y) < -1) continue;
+    const col = tuftCols[Math.floor(rng() * tuftCols.length)], h = 2 + Math.floor(rng() * 3.4);
+    put(x, y, 1, h, col); put(x + 2, y + 1, 1, h - 1, col); if (rng() < 0.65) put(x + 1, y + 2, 1, 1, tuftCols[Math.floor(rng() * 4)]);
+    if (rng() < 0.3) put(x - 2, y + 2, 1, 2, col);
+  }
+  // tiny wildflowers in the grass
+  const wfCols = ['#f4ead0', '#ffe58a', '#d9c6ff', '#ffd0d9', '#bfe5ff'];
+  for (let i = 0; i < 360; i++) {
+    const x = 20 + Math.floor(rng() * (WORLD - 40)), y = 20 + Math.floor(rng() * (WORLD - 40));
+    if (pondNorm(x, y) < 1.12 || pathHit(x, y, 1)) continue;
+    const col = wfCols[Math.floor(rng() * wfCols.length)];
+    put(x, y, 2, 1, col); put(x, y + 1, 1, 1, '#e9c95a'); put(x - 1, y + 2, 1, 2, '#3f7a44');
+    if (rng() < 0.5) { put(x + 2, y - 2, 1, 1, col); put(x + 2, y - 1, 1, 1, '#3f7a44'); }
+  }
+  // fallen leaves
+  const leafCols = ['#c77a35', '#d99a3e', '#a9572d', '#e0b04a', '#8a5a32', '#b8643a', '#d4a14c'];
+  for (let i = 0; i < 460; i++) {
+    const x = 16 + Math.floor(rng() * (WORLD - 32)), y = 16 + Math.floor(rng() * (WORLD - 32));
+    if (pondNorm(x, y) < 1.1) continue;
+    const col = leafCols[Math.floor(rng() * leafCols.length)];
+    put(x, y, 2, 1, col); if (rng() < 0.6) put(x + 1, y + 1, 1, 1, col); else put(x - 1, y, 1, 1, '#5e3b24');
+    if (rng() < 0.25) put(x + 2, y - 1, 1, 1, '#e6c26a');
+  }
+  // pebbles and leaf litter on the dirt paths
+  for (let i = 0; i < 1300; i++) {
+    const x = 40 + Math.floor(rng() * (WORLD - 80)), y = 40 + Math.floor(rng() * (WORLD - 80));
+    if (pondNorm(x, y) < 1.1 || pathDist(x, y) > -3) continue;
+    if (rng() < 0.55) { put(x, y, 2, 1, rng() < 0.5 ? '#8f8b80' : '#a59c86'); if (rng() < 0.4) put(x, y + 1, 1, 1, '#6f695e'); }
+    else { put(x, y, 2, 1, leafCols[Math.floor(rng() * leafCols.length)]); if (rng() < 0.5) put(x + 1, y + 1, 1, 1, '#6b4a2b'); }
+  }
+  const img = c.getImageData(0, 0, WORLD, WORLD);
+  WORLD_TEX = new Uint32Array(img.data.buffer);
+}
+
+/* ============================== 5. ENTITIES =============================== */
+let state = 'playing', lives = 3, simTime = 0, dayTime = DAY_START;
+let dyingT = 0, overT = 0, hintT = 0, hitFlash = 0, shake = 0;
+let player = null, frog = null, ais = [];
+let cam = { x: 0, z: 0, yaw: PLAYER_HEADING0 };
+const keys = new Set();
+const particles = [];
+let pIdx = 0;
+const FROG_SPEED = 17;
+
+function flapFrame(ph) { const t = ph - Math.floor(ph); return t < 0.30 ? 0 : t < 0.55 ? 1 : t < 0.80 ? 2 : 1; }
+
+/* --- 5a. Particle pool ---------------------------------------------------- */
+function initParticles() {
+  for (let i = 0; i < 280; i++) particles.push({ active: false, x: 0, y: 0, vx: 0, vy: 0, life: 0, max: 1, size: 1, color: '#fff', drag: 2, bright: false });
+}
+function spawnP(x, y, vx, vy, life, size, color, drag, bright) {
+  const p = particles[pIdx]; pIdx = (pIdx + 1) % particles.length;
+  p.active = true; p.x = x; p.y = y; p.vx = vx; p.vy = vy; p.life = life; p.max = life; p.size = size; p.color = color; p.drag = drag; p.bright = !!bright;
+}
+function updateParticles(dt) {
+  for (let i = 0; i < particles.length; i++) {
+    const p = particles[i]; if (!p.active) continue;
+    p.life -= dt; if (p.life <= 0) { p.active = false; continue; }
+    const k = Math.exp(-p.drag * dt); p.vx *= k; p.vy *= k; p.x += p.vx * dt; p.y += p.vy * dt;
+  }
+}
+
+/* --- 5b. Perch helpers & player ------------------------------------------- */
+function freePerchNear(x, y, maxD, forPlayer) {
+  let best = null, bd = maxD * maxD;
+  for (let i = 0; i < perches.length; i++) {
+    const p = perches[i]; if (p.owner && p.owner !== forPlayer) continue;
+    const d = dist2(x, y, p.x, p.y); if (d < bd) { bd = d; best = p; }
+  }
+  return best;
+}
+function landPlayer(perch) {
+  if (player.perch) player.perch.owner = null;
+  player.perch = perch; perch.owner = player;
+  player.mode = 'rest'; player.x = perch.x; player.y = perch.y; player.vx = 0; player.vy = 0; player.bank = 0;
+  // tiny landing sparkles
+  for (let i = 0; i < 6; i++) {
+    const a = Math.random() * TAU, s = 8 + Math.random() * 15;
+    spawnP(perch.x + Math.cos(a) * 5, perch.y + Math.sin(a) * 5, Math.cos(a) * s, Math.sin(a) * s - 6, 0.45 + Math.random() * 0.3, 1, i % 2 ? '#fff1c2' : '#ffc4d8', 2.2, false);
+  }
+}
+function takeOffPlayer(vx, vy) {
+  if (player.perch) { player.perch.owner = null; player.perch = null; }
+  player.mode = 'fly'; player.noAutoLand = 0.85;
+  if (vx === undefined) { vx = Math.cos(player.heading) * 24; vy = Math.sin(player.heading) * 24; }
+  player.vx = vx; player.vy = vy;
+  for (let i = 0; i < 5; i++) {
+    const a = Math.random() * TAU;
+    spawnP(player.x, player.y, Math.cos(a) * 18, Math.sin(a) * 18, 0.4, 1, '#ffe6c8', 2.5, false);
+  }
+}
+function toggleLand() {
+  if (state !== 'playing' || !player) return;
+  if (player.mode === 'rest') takeOffPlayer();
+  else {
+    const p = freePerchNear(player.x, player.y, 58, player);
+    if (p) landPlayer(p);
+  }
+}
+function hitPlayer() {
+  if (player.invuln > 0 || state !== 'playing') return;
+  lives--; hitFlash = 0.38; shake = 7; player.invuln = 2.4;
+  if (player.perch) { player.perch.owner = null; player.perch = null; }
+  player.mode = 'fly'; player.noAutoLand = 1.2;
+  let dx = player.x - frog.x, dy = player.y - frog.y; const d = Math.hypot(dx, dy) || 1; dx /= d; dy /= d;
+  player.heading = Math.atan2(dy, dx); player.angle = player.heading;
+  player.vx = dx * 235 + (Math.random() - 0.5) * 30; player.vy = dy * 235 + (Math.random() - 0.5) * 30;
+  const cols = ['#ff8fb0', '#ffd36b', '#fff3d2', '#ff6f9f', '#ffffff'];
+  for (let i = 0; i < 24; i++) {
+    const a = Math.random() * TAU, s = 35 + Math.random() * 150;
+    spawnP(player.x, player.y, dx * 80 + Math.cos(a) * s, dy * 80 + Math.sin(a) * s, 0.35 + Math.random() * 0.45, Math.random() < 0.35 ? 2 : 1, cols[i % cols.length], 3.2, true);
+  }
+  if (lives <= 0) { state = 'dying'; dyingT = 0; player.spin = 0; }
+}
+function updatePlayer(dt) {
+  const p = player;
+  if (p.invuln > 0) p.invuln = Math.max(0, p.invuln - dt);
+  if (p.noAutoLand > 0) p.noAutoLand = Math.max(0, p.noAutoLand - dt);
+  if (state === 'dying') {
+    const k = Math.exp(-1.2 * dt); p.vx *= k; p.vy *= k; p.x = clamp(p.x + p.vx * dt, 14, WORLD - 14); p.y = clamp(p.y + p.vy * dt, 14, WORLD - 14);
+    p.flapPhase += dt * 0.8; p.spin = (p.spin || 0) + dt * 5.5; dyingT += dt;
+    p.altVis += (24 - p.altVis) * (1 - Math.exp(-dt * 4)); p.bank += (0 - p.bank) * (1 - Math.exp(-dt * 5));
+    if (dyingT > 0.9) { state = 'over'; overT = 0; }
+    return;
+  }
+  if (state !== 'playing') return;
+  if (p.mode === 'rest') {
+    p.flapPhase += dt * 0.30;
+    p.stamina = Math.min(1, p.stamina + dt * 0.34);
+    const restAlt = p.perch && p.perch.type === 'branch' ? p.perch.h : 13;
+    p.altVis += (restAlt - p.altVis) * (1 - Math.exp(-dt * 7));
+    p.bank += (0 - p.bank) * (1 - Math.exp(-dt * 7));
+    p.vx = 0; p.vy = 0;
+    // any flight key wakes the butterfly and it lifts off in the direction it faces
+    if (inputFwd() !== 0 || inputTurn() !== 0) takeOffPlayer();
+    return;
+  }
+  // --- third-person flight: W/S thrust, A/D steer, momentum + drift ---
+  const fwd = inputFwd(), turn = inputTurn();
+  p.heading = wrapAngle(p.heading + turn * 2.2 * dt);
+  p.angle = p.heading;
+  p.turn = lerp(p.turn, turn, 1 - Math.exp(-dt * 7));
+  const acc = fwd > 0 ? PLAYER_CFG.accel * 0.78 : fwd < 0 ? -PLAYER_CFG.accel * 0.36 : 0;
+  p.vx += Math.cos(p.heading) * acc * dt; p.vy += Math.sin(p.heading) * acc * dt;
+  const drag = fwd === 0 ? 2.8 : 1.85, k = Math.exp(-drag * dt); p.vx *= k; p.vy *= k;
+  const maxSp = fwd < 0 ? PLAYER_CFG.maxSpeed * 0.42 : PLAYER_CFG.maxSpeed;
+  const sp = Math.hypot(p.vx, p.vy);
+  if (sp > maxSp) { p.vx = p.vx / sp * maxSp; p.vy = p.vy / sp * maxSp; }
+  p.x += p.vx * dt; p.y += p.vy * dt;
+  // soft world bounds
+  if (p.x < 22) { p.x = 22; p.vx = Math.abs(p.vx) * 0.45; } else if (p.x > WORLD - 22) { p.x = WORLD - 22; p.vx = -Math.abs(p.vx) * 0.45; }
+  if (p.y < 22) { p.y = 22; p.vy = Math.abs(p.vy) * 0.45; } else if (p.y > WORLD - 22) { p.y = WORLD - 22; p.vy = -Math.abs(p.vy) * 0.45; }
+  const sp2 = Math.hypot(p.vx, p.vy);
+  p.flapPhase += dt * (2.7 + sp2 / 36 + (fwd > 0 ? 0.5 : 0));
+  p.stamina = Math.max(0.28, p.stamina - dt * (0.045 + sp2 / 2600));
+  const bankT = turn * (0.16 + 0.20 * Math.min(1, sp2 / 110));
+  p.bank = lerp(p.bank, bankT, 1 - Math.exp(-dt * 7));
+  const flyAlt = 27 + Math.sin(p.flapPhase * TAU) * 1.6 + Math.sin(simTime * 1.3) * 0.8;
+  p.altVis += (flyAlt - p.altVis) * (1 - Math.exp(-dt * 6));
+  // wing dust in world space
+  p.dustTimer -= dt;
+  if (sp2 > 32 && p.dustTimer <= 0) {
+    p.dustTimer = 0.075;
+    const fxp = p.x - Math.cos(p.heading) * 7, fyp = p.y - Math.sin(p.heading) * 7;
+    spawnP(fxp + (Math.random() - 0.5) * 5, fyp + (Math.random() - 0.5) * 5, -p.vx * 0.1 + (Math.random() - 0.5) * 10, -p.vy * 0.1 + (Math.random() - 0.5) * 10, 0.5 + Math.random() * 0.35, 1, Math.random() < 0.4 ? '#ffd9e8' : '#fff0cc', 1.6, false);
+  }
+  // auto-land when drifting slowly right over a free perch
+  if (p.noAutoLand <= 0 && fwd === 0 && turn === 0 && sp2 < 17) {
+    const perch = freePerchNear(p.x, p.y, 18, p);
+    if (perch) landPlayer(perch);
+  }
+}
+function inputFwd() {
+  return ((keys.has('KeyW') || keys.has('ArrowUp')) ? 1 : 0) - ((keys.has('KeyS') || keys.has('ArrowDown')) ? 1 : 0);
+}
+function inputTurn() {
+  return ((keys.has('KeyD') || keys.has('ArrowRight')) ? 1 : 0) - ((keys.has('KeyA') || keys.has('ArrowLeft')) ? 1 : 0);
+}
+
+/* --- 5c. Frog: patrol, telegraph, tongue strike --------------------------- */
+function patrolAt(pa, scale) {
+  const e = pondEdge(pa) * scale;
+  return [POND.x + POND.rx * e * Math.cos(pa), POND.y + POND.ry * e * Math.sin(pa)];
+}
+function segDist(px, py, ax, ay, bx, by) {
+  const abx = bx - ax, aby = by - ay, l2 = abx * abx + aby * aby || 1;
+  let t = ((px - ax) * abx + (py - ay) * aby) / l2; t = clamp(t, 0, 1);
+  return Math.hypot(px - (ax + abx * t), py - (ay + aby * t));
+}
+function updateFrog(dt) {
+  const f = frog;
+  if (f.attackCd > 0) f.attackCd -= dt;
+  if (f.state === 'patrol') {
+    f.pa += FROG_SPEED * dt / 268;
+    const pos = patrolAt(f.pa, 1.062); f.x = pos[0]; f.y = pos[1];
+    const nx = patrolAt(f.pa + 0.02, 1.062);
+    f.patrolAngle = Math.atan2(nx[1] - f.y, nx[0] - f.x);
+    f.facing = angLerp(f.facing, f.patrolAngle, 1 - Math.exp(-dt * 4));
+    f.tip = 0; f.lunge = 0;
+    // trigger a strike: aim is locked on a led point now; moving/juking during the tense telegraph dodges it
+    if (state === 'playing' && f.attackCd <= 0 && player.invuln <= 0 && dist2(f.x, f.y, player.x, player.y) < FROG_RANGE * FROG_RANGE) {
+      // aim locks on the butterfly's current spot: loiter or fly straight at the frog and you are caught,
+      // but flying past at speed or swerving away during the tension telegraph makes the tongue miss.
+      f.targetX = clamp(player.x, 24, WORLD - 24);
+      f.targetY = clamp(player.y, 24, WORLD - 24);
+      f.aim = Math.atan2(f.targetY - f.y, f.targetX - f.x);
+      f.state = 'telegraph'; f.timer = FROG_TELE;
+    }
+  } else if (f.state === 'telegraph') {
+    f.timer -= dt;
+    // tense up toward the predicted spot (does not track the butterfly any more)
+    f.facing = angLerp(f.facing, f.aim, 1 - Math.exp(-dt * 16));
+    if (f.timer <= 0) {
+      const mx = f.x + Math.cos(f.aim) * 14, my = f.y + Math.sin(f.aim) * 14;
+      f.strikeAngle = Math.atan2(f.targetY - my, f.targetX - mx);
+      f.tipMax = clamp(Math.hypot(f.targetX - mx, f.targetY - my), 22, FROG_REACH);
+      f.state = 'strike'; f.timer = 0; f.hitDone = false; f.attackCd = FROG_COOLDOWN;
+      f.facing = f.strikeAngle;
+    }
+  } else if (f.state === 'strike') {
+    f.timer += dt;
+    const EXT = 0.09, HOLD = 0.05, RET = 0.30, TOT = EXT + HOLD + RET;
+    if (f.timer < EXT) { const u = f.timer / EXT; f.tip = f.tipMax * (1 - Math.pow(1 - u, 3)); f.lunge = 5 * (1 - Math.pow(1 - u, 2)); }
+    else if (f.timer < EXT + HOLD) { f.tip = f.tipMax; f.lunge = 5; }
+    else if (f.timer < TOT) { const u = (f.timer - EXT - HOLD) / RET; f.tip = f.tipMax * (1 - u * u); f.lunge = 5 * (1 - u); }
+    else { f.state = 'return'; f.timer = 0.40; f.tip = 0; f.lunge = 0; }
+    if (!f.hitDone && f.tip > 4 && state === 'playing' && player.invuln <= 0) {
+      const ca = Math.cos(f.strikeAngle), sa = Math.sin(f.strikeAngle);
+      const mx = f.x + ca * (14 + f.lunge), my = f.y + sa * (14 + f.lunge);
+      const ex = mx + ca * f.tip, ey = my + sa * f.tip;
+      if (segDist(player.x, player.y, mx, my, ex, ey) < 7.2) { f.hitDone = true; hitPlayer(); }
+    }
+  } else if (f.state === 'return') {
+    f.timer -= dt; f.tip = 0; f.lunge = 0;
+    f.facing = angLerp(f.facing, f.patrolAngle || f.facing, 1 - Math.exp(-dt * 5));
+    if (f.timer <= 0) { f.state = 'patrol'; f.attackCd = Math.max(f.attackCd, 0.55); }
+  }
+}
+function frogMouth(f, lunge) {
+  const a = f.strikeAngle !== undefined && (f.state === 'strike' || f.state === 'return') ? f.strikeAngle : f.facing;
+  const off = 14 + (lunge || 0);
+  return [f.x + Math.cos(a) * off, f.y + Math.sin(a) * off, a];
+}
+
+/* --- 5d. AI butterflies: boids + perching + soft pushes ------------------- */
+function makeAI(i, rng) {
+  const pal = i % SPR.ai.length;
+  let x, y, tries = 0;
+  do {
+    const a = (i + 0.35) / AI_COUNT * TAU + (rng() - 0.5) * 0.4, rr = 580 + rng() * 420;
+    x = POND.x + Math.cos(a) * rr; y = POND.y + Math.sin(a) * rr; tries++;
+  } while ((x < 120 || y < 120 || x > WORLD - 120 || y > WORLD - 120) && tries < 30);
+  const vx = (rng() - 0.5) * 70, vy = (rng() - 0.5) * 70, ang = Math.atan2(vy, vx);
+  return {
+    idx: i, x, y, vx, vy, angle: ang, spr: SPR.ai[pal], flapPhase: rng(), maxSpeed: 44 + rng() * 24,
+    state: 'fly', targetPerch: null, timer: 0, restCd: 2.5 + rng() * 7, decideCd: 1 + rng() * 2, wanderAngle: rng() * TAU,
+    landT: 0, phaseSeed: rng() * 100, bob: rng() * TAU
+  };
+}
+function releaseAI(b) {
+  if (b.targetPerch && b.targetPerch.owner === b) b.targetPerch.owner = null;
+  b.targetPerch = null;
+}
+function updateAI(dt) {
+  const n = ais.length, rng = Math.random;
+  for (let i = 0; i < n; i++) {
+    const b = ais[i];
+    if (b.state === 'perch') {
+      b.timer -= dt; b.flapPhase += dt * 0.28;
+      if (b.timer <= 0) {
+        releaseAI(b); b.state = 'fly'; b.restCd = 5 + rng() * 8; b.decideCd = 1.2 + rng() * 2;
+        const a = Math.atan2(b.y - POND.y, b.x - POND.x) + (rng() - 0.5) * 1.6;
+        b.vx = Math.cos(a) * 34; b.vy = Math.sin(a) * 34; b.flapPhase = rng();
+        for (let k = 0; k < 2; k++) spawnP(b.x, b.y, Math.cos(a) * 12 + (rng() - 0.5) * 10, Math.sin(a) * 12 + (rng() - 0.5) * 10, 0.4, 1, '#fff0c8', 2, false);
+      }
+      continue;
+    }
+    // --- steering accumulation ---
+    let ax = 0, ay = 0, sepX = 0, sepY = 0, aliX = 0, aliY = 0, cohX = 0, cohY = 0, cnt = 0;
+    for (let j = 0; j < n; j++) {
+      if (j === i) continue;
+      const o = ais[j], dx = b.x - o.x, dy = b.y - o.y, d2 = dx * dx + dy * dy;
+      if (d2 < 78 * 78) {
+        aliX += o.vx; aliY += o.vy; cohX += o.x; cohY += o.y; cnt++;
+        if (d2 < 27 * 27) { const d = Math.sqrt(d2) || 1, f = (27 - d) / 27; sepX += dx / d * f; sepY += dy / d * f; }
+      }
+    }
+    ax += sepX * 190; ay += sepY * 190;
+    if (cnt > 0) { ax += (cohX / cnt - b.x) * 0.42 + (aliX / cnt - b.vx) * 0.55; ay += (cohY / cnt - b.y) * 0.42 + (aliY / cnt - b.vy) * 0.55; }
+    // lazy organic wander
+    b.phaseSeed += dt;
+    b.wanderAngle += (Math.sin(b.phaseSeed * 0.7 + i) * 0.9 + Math.sin(b.phaseSeed * 1.9 + i * 2.1) * 0.5) * dt * 2.2;
+    const ws = 30 * (b.state === 'landing' ? 0.15 : 1);
+    ax += Math.cos(b.wanderAngle) * ws; ay += Math.sin(b.wanderAngle) * ws;
+    // keep clear of the frog and world edges
+    const fdx = b.x - frog.x, fdy = b.y - frog.y, fd = Math.hypot(fdx, fdy);
+    if (fd < 100) { const f = (100 - fd) / 100; ax += fdx / (fd || 1) * 230 * f; ay += fdy / (fd || 1) * 230 * f; if (b.state === 'landing' && fd < 70) { releaseAI(b); b.state = 'fly'; b.restCd = 3 + rng() * 3; } }
+    if (b.x < 100) ax += (100 - b.x) * 3; else if (b.x > WORLD - 100) ax -= (b.x - (WORLD - 100)) * 3;
+    if (b.y < 100) ay += (100 - b.y) * 3; else if (b.y > WORLD - 100) ay -= (b.y - (WORLD - 100)) * 3;
+
+    if (b.state === 'landing') {
+      const tp = b.targetPerch;
+      if (!tp || (tp.owner && tp.owner !== b)) { releaseAI(b); b.state = 'fly'; b.restCd = 3; }
+      else {
+        b.landT += dt;
+        const dx = tp.x - b.x, dy = tp.y - b.y, d = Math.hypot(dx, dy);
+        if (d < 6.5) {
+          b.x = tp.x; b.y = tp.y; b.vx = 0; b.vy = 0; b.state = 'perch'; b.timer = 3.2 + rng() * 5.5; b.targetPerch = tp; b.flapPhase = 0;
+          for (let k = 0; k < 3; k++) spawnP(b.x, b.y, (rng() - 0.5) * 16, (rng() - 0.5) * 16 - 4, 0.4, 1, '#fff1c9', 2, false);
+          continue;
+        }
+        if (b.landT > 7.5) { releaseAI(b); b.state = 'fly'; b.restCd = 4; }
+        else { const sp = 66 + d * 0.8; ax += dx / d * sp * 2.4 - b.vx * 2.1; ay += dy / d * sp * 2.4 - b.vy * 2.1; }
+      }
+    } else {
+      b.restCd -= dt;
+      if (b.restCd <= 0) {
+        b.decideCd -= dt;
+        if (b.decideCd <= 0) {
+          b.decideCd = 1.1 + rng() * 1.8;
+          const perch = freePerchNear(b.x, b.y, 150, b);
+          if (perch && dist2(perch.x, perch.y, frog.x, frog.y) > 115 * 115 && pondNorm(perch.x, perch.y) > 1.12 && rng() < 0.72) {
+            perch.owner = b; b.targetPerch = perch; b.state = 'landing'; b.landT = 0;
+          }
+        }
+      }
+    }
+    // integrate
+    b.vx += ax * dt; b.vy += ay * dt;
+    const drag = Math.exp(-(b.state === 'landing' ? 1.8 : 1.15) * dt); b.vx *= drag; b.vy *= drag;
+    const mx = b.state === 'landing' ? 88 : b.maxSpeed, sp = Math.hypot(b.vx, b.vy);
+    if (sp > mx) { b.vx = b.vx / sp * mx; b.vy = b.vy / sp * mx; }
+    b.x = clamp(b.x + b.vx * dt, 50, WORLD - 50); b.y = clamp(b.y + b.vy * dt, 50, WORLD - 50);
+    const sp2 = Math.hypot(b.vx, b.vy);
+    if (sp2 > 5) b.angle = angLerp(b.angle, Math.atan2(b.vy, b.vx), 1 - Math.exp(-dt * 8));
+    if (b.state === 'landing' && b.targetPerch) b.angle = angLerp(b.angle, Math.atan2(b.targetPerch.y - b.y, b.targetPerch.x - b.x), 1 - Math.exp(-dt * 9));
+    b.flapPhase += dt * (2.6 + sp2 / 40);
+  }
+  // soft pushes: AI ↔ AI
+  for (let i = 0; i < n; i++) {
+    const a = ais[i]; if (a.state === 'perch') continue;
+    for (let j = i + 1; j < n; j++) {
+      const b = ais[j]; if (b.state === 'perch' && a.state === 'perch') continue;
+      const dx = b.x - a.x, dy = b.y - a.y, d2 = dx * dx + dy * dy, minD = 15;
+      if (d2 < minD * minD && d2 > 0.0001) {
+        const d = Math.sqrt(d2), nx = dx / d, ny = dy / d, ov = minD - d, f = ov * 5;
+        if (a.state !== 'perch' && b.state !== 'perch') { a.x -= nx * ov * 0.5; a.y -= ny * ov * 0.5; b.x += nx * ov * 0.5; b.y += ny * ov * 0.5; a.vx -= nx * f; a.vy -= ny * f; b.vx += nx * f; b.vy += ny * f; }
+        else if (a.state === 'perch') { b.x += nx * ov; b.y += ny * ov; b.vx += nx * f * 1.5; b.vy += ny * f * 1.5; if (b.state === 'landing' && b.targetPerch && dist2(b.x, b.y, b.targetPerch.x, b.targetPerch.y) > 40 * 40) { releaseAI(b); b.state = 'fly'; b.restCd = 3 + rng() * 3; } }
+        else { a.x -= nx * ov; a.y -= ny * ov; a.vx -= nx * f * 1.5; a.vy -= ny * f * 1.5; if (a.state === 'landing' && a.targetPerch && dist2(a.x, a.y, a.targetPerch.x, a.targetPerch.y) > 40 * 40) { releaseAI(a); a.state = 'fly'; a.restCd = 3 + rng() * 3; } }
+      }
+    }
+  }
+  // soft push: player ↔ AI (gentle, harmless)
+  if (player && state !== 'over') {
+    for (let i = 0; i < n; i++) {
+      const b = ais[i], dx = b.x - player.x, dy = b.y - player.y, d2 = dx * dx + dy * dy, minD = 16;
+      if (d2 < minD * minD && d2 > 0.0001) {
+        const d = Math.sqrt(d2), nx = dx / d, ny = dy / d, ov = minD - d;
+        const playerMovable = player.mode !== 'rest' && state === 'playing';
+        if (b.state !== 'perch') {
+          if (playerMovable) { player.x -= nx * ov * 0.55; player.y -= ny * ov * 0.55; player.vx -= nx * ov * 14; player.vy -= ny * ov * 14; b.x += nx * ov * 0.45; b.y += ny * ov * 0.45; b.vx += nx * ov * 12; b.vy += ny * ov * 12; }
+          else { b.x += nx * ov; b.y += ny * ov; b.vx += nx * ov * 16; b.vy += ny * ov * 16; if (b.state === 'landing') { releaseAI(b); b.state = 'fly'; b.restCd = 3.5; } }
+        } else if (playerMovable) { player.x -= nx * ov; player.y -= ny * ov; player.vx -= nx * ov * 12; player.vy -= ny * ov * 12; }
+      }
+    }
+  }
+}
+
+/* --- 5e. Simulation reset & update --------------------------------------- */
+const CAM = { dist: 80, side: 16, height: 46, pitch: 13 * Math.PI / 180, fovK: 0.54, yawFollow: 6.2, posFollow: 6.5 };
+const trail = []; let trailIdx = 0, trailTimer = 0;
+function initTrail() {
+  for (let i = 0; i < 64; i++) trail.push({ active: false, x: 0, y: 0, vx: 0, vy: 0, life: 0, max: 1, size: 1, color: '#ffd36b' });
+}
+function updateTrail(dt) {
+  for (let i = 0; i < trail.length; i++) {
+    const t = trail[i]; if (!t.active) continue;
+    t.life -= dt; if (t.life <= 0) { t.active = false; continue; }
+    t.x += t.vx * dt; t.y += t.vy * dt; t.vx *= Math.exp(-1.5 * dt); t.vy *= Math.exp(-1.1 * dt);
+  }
+  const p = player; if (!p) return;
+  trailTimer -= dt;
+  const speed = p.mode === 'fly' ? Math.hypot(p.vx, p.vy) : 0;
+  const flying = state === 'playing' && p.mode === 'fly' && speed > 24;
+  if (trailTimer <= 0 && state === 'playing' && (flying || p.mode === 'rest')) {
+    trailTimer = flying ? 0.045 : 0.22;
+    const t = trail[trailIdx]; trailIdx = (trailIdx + 1) % trail.length;
+    const cols = ['#ffd36b', '#ffe9a8', '#ff9cc0', '#ffc23d', '#fff6d8'];
+    t.active = true;
+    t.x = HERO_SX - 8 + (Math.random() - 0.5) * 52; t.y = HERO_SY + 14 + (Math.random() - 0.2) * 22;
+    t.vx = -16 - Math.random() * 34 - (flying ? 12 : 0); t.vy = 5 + Math.random() * 16;
+    t.life = t.max = (flying ? 0.55 : 0.7) + Math.random() * 0.45;
+    t.size = Math.random() < 0.28 ? 2 : 1; t.color = cols[(Math.random() * cols.length) | 0];
+  }
+}
+function resetSim() {
+  state = 'playing'; lives = 3; simTime = 0; dayTime = DAY_START; dyingT = 0; overT = 0; hintT = 0; hitFlash = 0; shake = 0;
+  for (const p of perches) p.owner = null;
+  for (const p of particles) p.active = false;
+  for (const t of trail) t.active = false;
+  trailTimer = 0;
+  player = {
+    x: START.x, y: START.y, vx: 0, vy: 0, heading: PLAYER_HEADING0, angle: PLAYER_HEADING0, turn: 0, bank: 0, altVis: 13,
+    mode: 'rest', perch: startPerch, flapPhase: 0, stamina: 0.85, invuln: 0, noAutoLand: 0, dustTimer: 0, spin: 0
+  };
+  if (startPerch) startPerch.owner = player;
+  const fp = patrolAt(2.05, 1.062);
+  frog = { pa: 2.05, x: fp[0], y: fp[1], facing: 0, patrolAngle: 0, state: 'patrol', timer: 0, aim: 0, strikeAngle: 0, targetX: 0, targetY: 0, tip: 0, tipMax: 0, lunge: 0, attackCd: 0, hitDone: false };
+  const f2 = patrolAt(2.07, 1.062); frog.patrolAngle = Math.atan2(f2[1] - frog.y, f2[0] - frog.x); frog.facing = frog.patrolAngle;
+  ais = [];
+  const rng = mulberry32((Date.now() & 0xffff) + 17);
+  for (let i = 0; i < AI_COUNT; i++) ais.push(makeAI(i, rng));
+  keys.clear();
+  // third-person chase camera starts directly behind the butterfly, looking up the trail toward the pond
+  const h0 = PLAYER_HEADING0;
+  cam.yaw = h0;
+  cam.x = player.x - Math.cos(h0) * CAM.dist - Math.sin(h0) * CAM.side;
+  cam.z = player.y - Math.sin(h0) * CAM.dist + Math.cos(h0) * CAM.side;
+  HERO_SX = VW * 0.40; HERO_SY = VH * 0.63;
+}
+function updateSim(dt) {
+  simTime += dt; dayTime = (dayTime + dt / DAY_LEN) % 1;
+  hintT += dt; overT += dt; if (hitFlash > 0) hitFlash = Math.max(0, hitFlash - dt * 2.8);
+  if (shake > 0) shake = Math.max(0, shake - dt * 26);
+  updatePlayer(dt);
+  updateFrog(dt);
+  updateAI(dt);
+  updateParticles(dt);
+  // chase camera: yaw follows the butterfly's heading with a little lag; position trails behind & slightly to the right
+  const p = player, sp = Math.hypot(p.vx, p.vy);
+  const targetYaw = p.heading + clamp(p.turn * 0.10, -0.16, 0.16);
+  cam.yaw = angLerp(cam.yaw, targetYaw, 1 - Math.exp(-dt * CAM.yawFollow));
+  const fx = Math.cos(cam.yaw), fz = Math.sin(cam.yaw), rx = -fz, rz = fx;
+  const dist = CAM.dist + sp * 0.055;
+  const tx = p.x - fx * dist + rx * CAM.side, tz = p.y - fz * dist + rz * CAM.side;
+  const kp = 1 - Math.exp(-dt * CAM.posFollow);
+  cam.x += (tx - cam.x) * kp; cam.z += (tz - cam.z) * kp;
+  updateTrail(dt);
+}
+
+/* ============================== 6. RENDER (THIRD-PERSON DEPTH CAMERA) ===== */
+let VW = 480, VH = 270, PIX = 3, mainCtx = null, buf = null, bctx = null;
+let glowWarm = null, glowCool = null, vignette = null, sceneImg = null, scenePix = null, skyRows = null;
+let HERO_SX = 192, HERO_SY = 170, HERO_TILT = 0;
+let rq = [];
+const F = { fx: 1, fz: 0, rx: 0, rz: 1, cosT: 0.974, sinT: 0.225, tanT: 0.231 };
+const _pa = { sx: 0, sy: 0, zc: 1, d: 0, scale: 1 }, _pb = { sx: 0, sy: 0, zc: 1, d: 0, scale: 1 }, _pc = { sx: 0, sy: 0, zc: 1, d: 0, scale: 1 };
+let focal = 260, cxs = 240, cys = 135, hy = 73, horizonRow = 73;
+let camH = CAM.height;
+const SKY_TOP = [46, 78, 68], SKY_MID = [92, 124, 94], SKY_BOT = [178, 178, 128];
+const FOG = [170, 174, 124];
+const SUN_AZ = -0.52;
+let sunSX = 0, sunSY = 0, sunVisible = false, sunWarm = 1;
+const STARS = [];
+(function () { const r = mulberry32(909); for (let i = 0; i < 80; i++) STARS.push({ u: r(), v: 0.08 + r() * 0.8, ph: r() * TAU, sp: 0.7 + r() * 1.6 }); })();
+const MOTES = [];
+(function () { const r = mulberry32(414); for (let i = 0; i < 34; i++) MOTES.push({ u: r(), v: r(), vx: 3 + r() * 7, vy: -1.5 - r() * 4, ph: r() * TAU, sp: 0.5 + r() * 1.2 }); })();
+
+const day = { r: 255, g: 255, b: 255, night: 0 };
+const DAY_STOPS = [
+  { t: 0.00, c: [208, 170, 200], n: 0.40 }, { t: 0.06, c: [255, 200, 170], n: 0.14 },
+  { t: 0.14, c: [255, 248, 236], n: 0.00 }, { t: 0.30, c: [255, 255, 255], n: 0.00 },
+  { t: 0.48, c: [255, 249, 236], n: 0.00 }, { t: 0.555, c: [255, 220, 170], n: 0.08 },
+  { t: 0.62, c: [240, 170, 175], n: 0.30 }, { t: 0.68, c: [174, 144, 202], n: 0.62 },
+  { t: 0.735, c: [148, 154, 218], n: 0.95 }, { t: 0.76, c: [140, 152, 220], n: 1.00 },
+  { t: 0.91, c: [140, 152, 220], n: 1.00 }, { t: 0.95, c: [168, 146, 204], n: 0.55 },
+  { t: 0.985, c: [208, 170, 200], n: 0.40 }, { t: 1.00, c: [208, 170, 200], n: 0.40 }
+];
+function sampleDay(t) {
+  for (let i = 0; i < DAY_STOPS.length - 1; i++) {
+    const a = DAY_STOPS[i], b = DAY_STOPS[i + 1];
+    if (t >= a.t && t <= b.t) {
+      const u = (t - a.t) / (b.t - a.t), s = u * u * (3 - 2 * u);
+      day.r = lerp(a.c[0], b.c[0], s); day.g = lerp(a.c[1], b.c[1], s); day.b = lerp(a.c[2], b.c[2], s); day.night = lerp(a.n, b.n, s); return;
+    }
+  }
+}
+function makeGlow(size, rgbStr) {
+  const [c, x] = makeCanvas(size, size), g = x.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+  g.addColorStop(0, 'rgba(' + rgbStr + ',0.92)'); g.addColorStop(0.36, 'rgba(' + rgbStr + ',0.42)');
+  g.addColorStop(0.7, 'rgba(' + rgbStr + ',0.11)'); g.addColorStop(1, 'rgba(' + rgbStr + ',0)');
+  x.fillStyle = g; x.fillRect(0, 0, size, size); return c;
+}
+function computeSkyRows() {
+  skyRows = new Uint32Array(VH);
+  for (let y = 0; y < VH; y++) {
+    const t = clamp(y / Math.max(1, hy), 0, 1);
+    let r, g, b;
+    if (t < 0.55) { const u = t / 0.55, s = u * u * (3 - 2 * u); r = lerp(SKY_TOP[0], SKY_MID[0], s); g = lerp(SKY_TOP[1], SKY_MID[1], s); b = lerp(SKY_TOP[2], SKY_MID[2], s); }
+    else { const u = (t - 0.55) / 0.45, s = u * u * (3 - 2 * u); r = lerp(SKY_MID[0], SKY_BOT[0], s); g = lerp(SKY_MID[1], SKY_BOT[1], s); b = lerp(SKY_MID[2], SKY_BOT[2], s); }
+    skyRows[y] = 0xff000000 | ((b | 0) << 16) | ((g | 0) << 8) | (r | 0);
+  }
+}
+function resizeAll() {
+  if (typeof resizeCanvas !== 'function') return;
+  const w = Math.max(320, windowWidth), h = Math.max(240, windowHeight);
+  resizeCanvas(w, h, true); pixelDensity(1); noSmooth();
+  PIX = Math.max(1, Math.round(Math.min(w / 480, h / 270)));
+  VW = Math.ceil(w / PIX); VH = Math.ceil(h / PIX);
+  buf = document.createElement('canvas'); buf.width = VW; buf.height = VH;
+  bctx = buf.getContext('2d'); bctx.imageSmoothingEnabled = false;
+  mainCtx = drawingContext; mainCtx.imageSmoothingEnabled = false;
+  if (!glowWarm) { glowWarm = makeGlow(128, '255,216,150'); glowCool = makeGlow(256, '110,220,220'); }
+  vignette = document.createElement('canvas'); vignette.width = VW; vignette.height = VH;
+  const vc = vignette.getContext('2d'), gr = vc.createRadialGradient(VW / 2, VH * 0.56, Math.min(VW, VH) * 0.34, VW / 2, VH * 0.56, Math.hypot(VW, VH) * 0.56);
+  gr.addColorStop(0, 'rgba(8,14,20,0)'); gr.addColorStop(0.72, 'rgba(8,14,20,0.12)'); gr.addColorStop(1, 'rgba(8,14,20,0.40)');
+  vc.fillStyle = gr; vc.fillRect(0, 0, VW, VH);
+  sceneImg = bctx.createImageData(VW, VH); scenePix = new Uint32Array(sceneImg.data.buffer);
+  for (let i = 3; i < scenePix.length; i += 4) scenePix[i] = 255;
+  updateCamBasis(); computeSkyRows();
+}
+function onWindowResize() { clearTimeout(onWindowResize._t); onWindowResize._t = setTimeout(resizeAll, 70); }
+function updateCamBasis() {
+  F.cosT = Math.cos(CAM.pitch); F.sinT = Math.sin(CAM.pitch); F.tanT = F.sinT / F.cosT;
+  F.fx = Math.cos(cam.yaw); F.fz = Math.sin(cam.yaw); F.rx = -F.fz; F.rz = F.fx;
+  focal = VW * CAM.fovK; cxs = VW / 2; cys = VH / 2;
+  hy = cys - focal * F.tanT; horizonRow = Math.max(0, Math.floor(hy));
+  camH = CAM.height + Math.sin(simTime * 1.25) * 0.35;
+}
+function projectTo(x, y, h, out) {
+  const dx = x - cam.x, dz = y - cam.z;
+  const d = dx * F.fx + dz * F.fz, l = dx * F.rx + dz * F.rz, u = h - camH;
+  let zc = d * F.cosT - u * F.sinT; if (zc < 1) zc = 1;
+  const yc = d * F.sinT + u * F.cosT;
+  out.zc = zc; out.d = d; out.sx = cxs + focal * l / zc; out.sy = cys - focal * yc / zc; out.scale = focal / zc;
+  return out;
+}
+
+/* --- 6a. Ground-plane mode-7 pass (per-pixel sky + textured forest floor) -- */
+function fillScene() {
+  const c = bctx;
+  const topLimit = Math.min(VH, horizonRow);
+  for (let y = 0; y < topLimit; y++) scenePix.fill(skyRows[y], y * VW, y * VW + VW);
+  const cosT = F.cosT, sinT = F.sinT, f = focal, cx0 = cxs, cy0 = cys, fxv = F.fx, fzv = F.fz, rxv = F.rx, rzv = F.rz;
+  const camX = cam.x, camZ = cam.z, ch = camH, tex = WORLD_TEX, WV = WORLD;
+  const FR = FOG[0], FG = FOG[1], FB = FOG[2];
+  const outCol = 0xff000000 | (52 << 16) | (84 << 8) | 46;
+  const farCol = 0xff000000 | (FB << 16) | (FG << 8) | FR;
+  const cutRow = VH - 46; // nearest rows render at full res; farther rows at half horizontal res (retro, fast)
+  for (let sy = horizonRow; sy < VH; sy++) {
+    const rowBase = sy * VW, ycam = (cy0 - sy) / f, denom = sinT - ycam * cosT;
+    if (denom < 0.0008) { scenePix.fill(farCol, rowBase, rowBase + VW); continue; }
+    const inv = ch / denom, A = inv * (cosT + ycam * sinT);
+    if (A > 1150) { scenePix.fill(farCol, rowBase, rowBase + VW); continue; }
+    const fog = 1 - Math.exp(-A / 470);
+    if (fog > 0.985) { scenePix.fill(farCol, rowBase, rowBase + VW); continue; }
+    const omf = 1 - fog, latK = inv / f;
+    const stepPx = sy < cutRow ? 2 : 1;
+    let wx = camX + fxv * A + rxv * ((-cx0) * latK), wz = camZ + fzv * A + rzv * ((-cx0) * latK);
+    const stepX = rxv * latK * stepPx, stepZ = rzv * latK * stepPx;
+    if (fog < 0.025) {
+      // near rows: no fog blend needed
+      for (let sx = 0; sx < VW; sx += stepPx, wx += stepX, wz += stepZ) {
+        let p = outCol;
+        if (wx >= 0 && wz >= 0 && wx < WV - 1 && wz < WV - 1) p = tex[(wz | 0) * WV + (wx | 0)];
+        p = (p & 0x00ffffff) | 0xff000000;
+        scenePix[rowBase + sx] = p;
+        if (stepPx === 2 && sx + 1 < VW) scenePix[rowBase + sx + 1] = p;
+      }
+    } else {
+      for (let sx = 0; sx < VW; sx += stepPx, wx += stepX, wz += stepZ) {
+        let p = outCol;
+        if (wx >= 0 && wz >= 0 && wx < WV - 1 && wz < WV - 1) p = tex[(wz | 0) * WV + (wx | 0)];
+        const r = (p & 255), g = ((p >> 8) & 255), b = ((p >> 16) & 255);
+        const val = 0xff000000 | (((b * omf + FB * fog) | 0) << 16) | (((g * omf + FG * fog) | 0) << 8) | ((r * omf + FR * fog) | 0);
+        scenePix[rowBase + sx] = val;
+        if (stepPx === 2 && sx + 1 < VW) scenePix[rowBase + sx + 1] = val;
+      }
+    }
+  }
+  c.putImageData(sceneImg, 0, 0);
+}
+
+/* --- 6b. Backdrop: sun, drifting distant forest silhouettes, mist ---------- */
+function drawStrip(c, img, yBottom, off) {
+  const w = img.width, y = Math.round(yBottom - img.height);
+  let x = off % w; if (x > 0) x -= w;
+  for (; x < VW; x += w) c.drawImage(img, Math.round(x), y);
+}
+function drawBackdrop(c) {
+  const rel = wrapAngle(SUN_AZ - cam.yaw), fovH = 2 * Math.atan((VW * 0.5) / focal);
+  sunVisible = Math.abs(rel) < fovH * 0.62;
+  sunSX = cxs + focal * Math.tan(clamp(rel, -1.2, 1.2)); sunSY = hy - 30;
+  sunWarm = clamp(1 - day.night * 1.25, 0, 1);
+  if (sunVisible) {
+    c.save(); c.globalCompositeOperation = 'lighter';
+    c.globalAlpha = 0.55 * (0.2 + 0.8 * sunWarm);
+    const rr = 130; c.drawImage(glowWarm, sunSX - rr, sunSY - rr * 0.82, rr * 2, rr * 1.64);
+    c.restore();
+  }
+  // distant layered forest strips (scroll with yaw, tile seamlessly)
+  const oFar = (-cam.yaw * 0.86 / fovH) * SPR.far.width;
+  const oMid = (-cam.yaw * 1.00 / fovH) * SPR.mid.width;
+  drawStrip(c, SPR.far, hy + 7, oFar);
+  drawStrip(c, SPR.mid, hy + 17, oMid);
+  // horizon mist band
+  const g = c.createLinearGradient(0, hy - 34, 0, hy + 30);
+  g.addColorStop(0, 'rgba(196,194,142,0)'); g.addColorStop(0.55, 'rgba(196,194,142,0.13)'); g.addColorStop(1, 'rgba(196,194,142,0)');
+  c.fillStyle = g; c.fillRect(0, hy - 34, VW, 64);
+}
+
+/* --- 6c. Ground-level water effects, lilies and soft tree shadows ---------- */
+function drawGroundDecals(c) {
+  // soft shadows beneath trees
+  c.fillStyle = 'rgba(10,24,18,0.20)';
+  for (let i = 0; i < trees.length; i++) {
+    const t = trees[i]; projectTo(t.x, t.y, 0, _pa);
+    if (_pa.zc < 10 || _pa.d < 6 || _pa.d > 1000) continue;
+    const s = _pa.scale; if (_pa.sx < -120 * s || _pa.sx > VW + 120 * s) continue;
+    c.beginPath(); c.ellipse(_pa.sx + 8 * s, _pa.sy + 1, 36 * s, 36 * s * 0.34, 0, 0, TAU); c.fill();
+  }
+  // water glints
+  for (let i = 0; i < glints.length; i++) {
+    const g = glints[i], gx = g.x + Math.sin(simTime * 0.25 + g.phase) * 2.5, gy = g.y + Math.sin(simTime * 0.18 + g.phase * 1.7) * 1.5;
+    projectTo(gx, gy, 0.3, _pa); if (_pa.zc < 12 || _pa.d < 8 || _pa.d > 900 || _pa.scale > 9) continue;
+    const a = 0.16 + 0.62 * (0.5 + 0.5 * Math.sin(simTime * g.speed + g.phase));
+    const w = Math.max(1, Math.round(g.len * _pa.scale * 0.85)), h = Math.max(1, Math.round(_pa.scale * 0.7));
+    c.fillStyle = 'rgba(200,244,234,' + a.toFixed(3) + ')'; c.fillRect(Math.round(_pa.sx), Math.round(_pa.sy), w, h);
+    if (g.len > 3) { c.fillStyle = 'rgba(226,252,242,' + (a * 0.6).toFixed(3) + ')'; c.fillRect(Math.round(_pa.sx) + 1, Math.round(_pa.sy) - h, Math.max(1, h - 1), h); }
+  }
+  // ambient ripple rings
+  for (let i = 0; i < rings.length; i++) {
+    const r = rings[i], p = ((simTime + r.phase) % r.period) / r.period, rad = 3 + p * 12;
+    const a = (1 - p) * 0.42 * Math.min(1, p * 8);
+    projectTo(r.x, r.y, 0.3, _pa); if (_pa.zc < 12 || _pa.d < 8 || _pa.d > 750 || _pa.scale > 7) continue;
+    c.fillStyle = 'rgba(206,246,238,' + a.toFixed(3) + ')';
+    for (let k = 0; k < 18; k++) {
+      if ((k + Math.floor(simTime * 0.9 + r.phase)) % 3 === 0) continue;
+      const ang = k / 18 * TAU, rx = Math.cos(ang) * rad * _pa.scale, ry = Math.sin(ang) * rad * 0.42 * _pa.scale;
+      c.fillRect(Math.round(_pa.sx + rx), Math.round(_pa.sy + ry), Math.max(1, Math.round(_pa.scale * 0.8)), Math.max(1, Math.round(_pa.scale * 0.6)));
+    }
+  }
+  // lily pads floating flat on the pond
+  for (let i = 0; i < lilies.length; i++) {
+    const l = lilies[i]; projectTo(l.x, l.y, 0.4, _pa); if (_pa.zc < 12 || _pa.d < 8 || _pa.d > 520) continue;
+    const s = _pa.scale; if (_pa.sx < -30 * s || _pa.sx > VW + 30 * s) continue;
+    const bob = Math.sin(simTime * 1.2 + l.phase) * 0.8;
+    c.drawImage(l.spr, _pa.sx - 11 * s, _pa.sy - 8 * s * 0.6 + bob * s * 0.4, 22 * s, 16 * s * 0.62);
+  }
+}
+
+/* --- 6d. Sorted billboard sprites (trees, flowers, ferns, frog, AI...) ----- */
+function drawGroundSprite(c, spr, wx, wy, phase, flip, alpha) {
+  const b = projectTo(wx, wy, 0, _pa); if (b.zc < 6 || b.d < 3) return;
+  const t = projectTo(wx, wy, spr.baseY, _pb);
+  let s = (b.sy - t.sy) / spr.baseY; if (!(s > 0.015) || !isFinite(s)) s = b.scale;
+  if (spr.maxScale && s > spr.maxScale) s = spr.maxScale;
+  if (s > 7.5) return;
+  const w = spr.w * s, h = spr.h * s;
+  if (b.sx + w * 0.55 + 8 < 0 || b.sx - w * 0.55 - 8 > VW) return;
+  const sway = spr.sway ? Math.sin(simTime * 1.9 + phase) * spr.sway * s : 0;
+  const y = b.sy - spr.baseY * s;
+  c.save();
+  if (alpha !== undefined && alpha < 1) c.globalAlpha = alpha;
+  c.translate(Math.round(b.sx + sway), 0);
+  if (flip < 0) c.scale(-1, 1);
+  c.drawImage(spr.img, -spr.ax * s, y, w, h);
+  c.restore();
+}
+function screenBeam(c, x0, y0, x1, y1, size, col) {
+  const dx = x1 - x0, dy = y1 - y0, len = Math.hypot(dx, dy), n = Math.max(1, Math.ceil(len));
+  c.fillStyle = col;
+  for (let i = 0; i <= n; i++) { const t = i / n; c.fillRect(Math.round(x0 + dx * t - size / 2), Math.round(y0 + dy * t - size / 2), size, size); }
+}
+function frogAimDir(f) {
+  return f.state === 'telegraph' ? f.aim : (f.state === 'strike' || f.state === 'return') ? f.strikeAngle : f.facing;
+}
+function drawFrogItem(c) {
+  const f = frog, aim = frogAimDir(f), lunge = f.lunge || 0;
+  const wx = f.x + Math.cos(aim) * lunge * 1.2, wy = f.y + Math.sin(aim) * lunge * 1.2;
+  const tense = f.state === 'telegraph' || f.state === 'strike';
+  const relx = Math.cos(aim) * F.rx + Math.sin(aim) * F.rz, flip = relx >= 0 ? 1 : -1;
+  drawGroundSprite(c, tense ? SPR.frogTense : SPR.frogIdle, wx, wy, 0, flip, 1);
+  projectTo(wx, wy, 0, _pa); if (_pa.zc < 8) return;
+  const mouth = projectTo(f.x + Math.cos(aim) * (7 + lunge * 1.2), f.y + Math.sin(aim) * (7 + lunge * 1.2), 15, _pb);
+  const th = Math.max(2, Math.min(7, Math.round(2.3 * mouth.scale + 0.5)));
+  if (f.state === 'telegraph') {
+    const len = 4 + Math.sin(simTime * 46) * 1.8, tip = projectTo(f.x + Math.cos(aim) * (7 + lunge + len), f.y + Math.sin(aim) * (7 + lunge + len), 15, _pc);
+    screenBeam(c, mouth.sx, mouth.sy, tip.sx, tip.sy, th + 1, '#74213e'); screenBeam(c, mouth.sx, mouth.sy, tip.sx, tip.sy, Math.max(1, th - 1), '#ff8fa8');
+  } else if (f.state === 'strike' && f.tip > 1) {
+    const bx = f.x + Math.cos(aim) * (7 + lunge * 1.2) + Math.cos(f.strikeAngle) * f.tip, by = f.y + Math.sin(aim) * (7 + lunge * 1.2) + Math.sin(f.strikeAngle) * f.tip;
+    const tip = projectTo(bx, by, 15, _pc);
+    screenBeam(c, mouth.sx, mouth.sy, tip.sx, tip.sy, th + 2, '#6b1d38'); screenBeam(c, mouth.sx, mouth.sy, tip.sx, tip.sy, th, '#ff7d9e');
+    if (th > 3) screenBeam(c, mouth.sx, mouth.sy, tip.sx, tip.sy, Math.max(1, th - 3), '#ffc1d0');
+    c.fillStyle = '#ffd6e0'; c.fillRect(Math.round(tip.sx - 1), Math.round(tip.sy - 1), 3, 3);
+  }
+}
+function drawAIItem(c, b) {
+  const perched = b.state === 'perch';
+  const alt = perched ? ((b.targetPerch ? b.targetPerch.h : 20) + 3) : 21 + Math.sin(simTime * 2.1 + b.bob) * 1.5;
+  const p = projectTo(b.x, b.y, alt, _pa); if (p.zc < 10 || p.d < 5) return;
+  const sc = p.scale; if (sc > 12) return;
+  const fr = perched ? 2 : flapFrame(b.flapPhase), spr = b.spr;
+  const w = spr.Wd * sc, h = spr.Ht * sc; if (p.sx + w < -6 || p.sx - w > VW + 6) return;
+  c.save(); c.translate(Math.round(p.sx), Math.round(p.sy)); const fl = Math.cos(b.angle) < 0 ? -1 : 1; c.scale(fl, 1);
+  c.drawImage(spr.frames[fr], -spr.halfW * sc, -spr.cy * sc, w, h); c.restore();
+}
+function buildRQ() {
+  rq.length = 0;
+  // trees (cull ones that would swallow the camera and huge foreground trunks)
+  for (let i = 0; i < trees.length; i++) {
+    const t = trees[i]; projectTo(t.x, t.y, 0, _pa);
+    if (_pa.zc < 34 || _pa.d < 52 || _pa.d > 1200 || _pa.scale > 4.4) continue;
+    if (_pa.sx + 170 * _pa.scale < -20 || _pa.sx - 170 * _pa.scale > VW + 20) continue;
+    rq.push({ k: 0, d: _pa.d, spr: t.spr, wx: t.x, wy: t.y, phase: i });
+  }
+  // flowers (swaying)
+  for (let i = 0; i < flowers.length; i++) {
+    const fl = flowers[i]; projectTo(fl.x, fl.y, 0, _pa);
+    if (_pa.zc < 14 || _pa.d < 25 || _pa.d > 640 || _pa.scale > 2.7) continue;
+    if (_pa.sx < -50 || _pa.sx > VW + 50) continue;
+    rq.push({ k: 1, d: _pa.d, spr: SPR.flowers[fl.variant], wx: fl.x, wy: fl.y, phase: fl.phase });
+  }
+  // ferns
+  for (let i = 0; i < ferns.length; i++) {
+    const fe = ferns[i]; projectTo(fe.x, fe.y, 0, _pa);
+    if (_pa.zc < 12 || _pa.d < 22 || _pa.d > 430 || _pa.scale > 2.9) continue;
+    if (_pa.sx < -60 || _pa.sx > VW + 60) continue;
+    rq.push({ k: 1, d: _pa.d, spr: fe.spr, wx: fe.x, wy: fe.y, phase: fe.phase });
+  }
+  // bushes, rocks, reeds
+  for (let i = 0; i < bushes.length; i++) { const b = bushes[i]; projectTo(b.x, b.y, 0, _pa); if (_pa.zc < 20 || _pa.d < 28 || _pa.d > 760 || _pa.scale > 3.2 || _pa.sx < -70 || _pa.sx > VW + 70) continue; rq.push({ k: 1, d: _pa.d, spr: b.spr, wx: b.x, wy: b.y, phase: 0 }); }
+  for (let i = 0; i < rocks.length; i++) { const r = rocks[i]; projectTo(r.x, r.y, 0, _pa); if (_pa.zc < 16 || _pa.d < 22 || _pa.d > 650 || _pa.scale > 3.6 || _pa.sx < -50 || _pa.sx > VW + 50) continue; rq.push({ k: 1, d: _pa.d, spr: r.spr, wx: r.x, wy: r.y, phase: 0 }); }
+  for (let i = 0; i < reeds.length; i++) { const r = reeds[i]; projectTo(r.x, r.y, 0, _pa); if (_pa.zc < 18 || _pa.d < 26 || _pa.d > 700 || _pa.scale > 3.0 || _pa.sx < -50 || _pa.sx > VW + 50) continue; rq.push({ k: 1, d: _pa.d, spr: r.spr, wx: r.x, wy: r.y, phase: 0 }); }
+  // frog
+  projectTo(frog.x, frog.y, 0, _pa); if (_pa.zc > 8) rq.push({ k: 2, d: _pa.d });
+  // AI butterflies
+  for (let i = 0; i < ais.length; i++) { const b = ais[i]; projectTo(b.x, b.y, b.state === 'perch' ? 20 : 21, _pa); if (_pa.zc > 10 && _pa.d > 5 && _pa.d < 760 && _pa.sx > -40 && _pa.sx < VW + 40) rq.push({ k: 3, d: _pa.d, b }); }
+  rq.sort((a, b) => b.d - a.d);
+}
+function drawRQ(c) {
+  for (let i = 0; i < rq.length; i++) {
+    const it = rq[i];
+    if (it.k === 0 || it.k === 1) drawGroundSprite(c, it.spr, it.wx, it.wy, it.phase, 1, 1);
+    else if (it.k === 2) drawFrogItem(c);
+    else drawAIItem(c, it.b);
+  }
+}
+
+/* --- 6e. Lighting pass: tint, god rays, glows, stars, fireflies ----------- */
+function drawLightPass(c) {
+  c.save(); c.globalCompositeOperation = 'multiply'; c.fillStyle = 'rgb(' + (day.r | 0) + ',' + (day.g | 0) + ',' + (day.b | 0) + ')';
+  c.fillRect(0, 0, VW, VH); c.restore();
+  c.save(); c.globalCompositeOperation = 'lighter';
+  // warm sun shafts
+  if (sunVisible && sunWarm > 0.05) {
+    for (let i = 0; i < 7; i++) {
+      const a = 1.78 + i * 0.105 + Math.sin(simTime * 0.12 + i * 1.7) * 0.012;
+      const reach = VH * 1.65 + 60, spread = 0.024 + 0.009 * Math.sin(i * 2.1);
+      c.globalAlpha = clamp(sunWarm * (0.042 + 0.018 * Math.sin(simTime * 0.21 + i * 2.3)), 0, 1);
+      c.fillStyle = '#ffe9ae';
+      c.beginPath(); c.moveTo(sunSX + Math.cos(a) * 26, sunSY + Math.sin(a) * 26);
+      c.lineTo(sunSX + Math.cos(a + spread) * reach, sunSY + Math.sin(a + spread) * reach);
+      c.lineTo(sunSX + Math.cos(a - spread) * reach, sunSY + Math.sin(a - spread) * reach); c.closePath(); c.fill();
+    }
+  }
+  // sunlit dust motes drifting in the god rays
+  if (sunWarm > 0.08) {
+    for (let i = 0; i < MOTES.length; i++) {
+      const m = MOTES[i], spanY = VH - hy + 20;
+      let mx = (m.u * VW + simTime * m.vx + Math.sin(simTime * 0.4 + m.ph) * 9) % VW; if (mx < 0) mx += VW;
+      let my = hy - 14 + ((m.v * spanY + simTime * m.vy) % spanY + spanY) % spanY;
+      const tw = 0.5 + 0.5 * Math.sin(simTime * m.sp * 2 + m.ph);
+      c.globalAlpha = clamp(sunWarm * (0.10 + 0.34 * tw), 0, 1); c.fillStyle = i % 4 === 0 ? '#fff3c8' : '#ffd98a';
+      c.fillRect(Math.round(mx), Math.round(my), 1, i % 5 === 0 ? 2 : 1);
+    }
+  }
+  // pond glow at night
+  if (day.night > 0.02) {
+    projectTo(POND.x, POND.y, 0, _pa);
+    if (_pa.zc > 12 && _pa.d > 10) {
+      const r = clamp(330 * _pa.scale, 120, 520);
+      c.globalAlpha = day.night * 0.48; c.drawImage(glowCool, _pa.sx - r, _pa.sy - r * 0.42, r * 2, r * 0.84);
+    }
+  }
+  // stars
+  if (day.night > 0.2) {
+    for (let i = 0; i < STARS.length; i++) {
+      const st = STARS[i], sx = (((st.u + cam.yaw * 0.22) % 1) + 1) % 1 * VW, sy = st.v * Math.max(20, hy - 8);
+      const tw = 0.5 + 0.5 * Math.sin(simTime * st.sp + st.ph);
+      c.globalAlpha = day.night * (0.25 + 0.6 * tw); c.fillStyle = '#dfe8ff'; c.fillRect(Math.round(sx), Math.round(sy), 1, 1);
+    }
+  }
+  // fireflies hovering above the forest floor
+  if (day.night > 0.1) {
+    for (let i = 0; i < fireflyHomes.length; i++) {
+      const h = fireflyHomes[i], tt = simTime * h.speed + h.phase;
+      const fx = h.x + Math.cos(tt) * h.r + Math.sin(tt * 1.7) * 6, fy = h.y + Math.sin(tt * 0.8) * h.r * 0.55 + Math.cos(tt * 1.3) * 5, fh = 13 + Math.sin(tt * 1.3 + 1) * 7;
+      const p = projectTo(fx, fy, fh, _pa); if (p.zc < 14 || p.d < 8 || p.d > 520) continue;
+      if (p.sx < 2 || p.sy < 2 || p.sx > VW - 2 || p.sy > VH - 2) continue;
+      const blink = Math.max(0, Math.sin(simTime * (1.1 + h.tint * 1.2) + h.phase * 3)), a = day.night * (0.14 + 0.86 * blink);
+      const warm = h.tint > 0.72, core = warm ? '255,246,190' : '220,255,180', halo = warm ? '255,232,140' : '176,250,140';
+      c.fillStyle = 'rgba(' + halo + ',' + (a * 0.16).toFixed(3) + ')'; c.fillRect(Math.round(p.sx) - 3, Math.round(p.sy) - 3, 7, 7);
+      c.fillStyle = 'rgba(' + halo + ',' + (a * 0.34).toFixed(3) + ')'; c.fillRect(Math.round(p.sx) - 2, Math.round(p.sy) - 2, 5, 5);
+      c.fillStyle = 'rgba(' + core + ',' + a.toFixed(3) + ')'; c.fillRect(Math.round(p.sx) - 1, Math.round(p.sy) - 1, 3, 3);
+      c.fillStyle = 'rgba(255,255,235,' + a.toFixed(3) + ')'; c.fillRect(Math.round(p.sx), Math.round(p.sy), 1 + h.rad, 1);
+    }
+  }
+  c.restore();
+}
+
+/* --- 6f. Particles, golden trail, the hero butterfly ----------------------- */
+function drawWorldParticles(c) {
+  for (let i = 0; i < particles.length; i++) {
+    const p = particles[i]; if (!p.active) continue;
+    projectTo(p.x, p.y, 20, _pa); if (_pa.zc < 10 || _pa.d < 4) continue;
+    if (_pa.sx < -4 || _pa.sx > VW + 4 || _pa.sy < -4 || _pa.sy > VH + 4) continue;
+    const sz = Math.max(1, Math.round((p.size || 1) * Math.min(3.2, _pa.scale * 1.15)));
+    c.globalAlpha = clamp(p.life / p.max, 0, 1); c.fillStyle = p.color; c.fillRect(Math.round(_pa.sx), Math.round(_pa.sy), sz, sz);
+  }
+  c.globalAlpha = 1;
+}
+function drawTrail(c) {
+  for (let i = 0; i < trail.length; i++) {
+    const t = trail[i]; if (!t.active) continue;
+    const a = clamp(t.life / t.max, 0, 1); c.globalAlpha = a * (0.35 + 0.55 * a);
+    c.fillStyle = t.color; c.fillRect(Math.round(t.x), Math.round(t.y), t.size, t.size);
+    if (t.size > 1) { c.globalAlpha *= 0.5; c.fillRect(Math.round(t.x) - 1, Math.round(t.y) + 1, 1, 1); c.fillRect(Math.round(t.x) + 1, Math.round(t.y) - 1, 1, 1); }
+  }
+  c.globalAlpha = 1;
+}
+function drawHero(c) {
+  const p = player;
+  // butterfly glow halo (stronger when rested / at night)
+  projectTo(p.x, p.y, p.altVis, _pa);
+  const bobFly = p.mode === 'rest' ? 0 : Math.sin(simTime * 2.3) * 1.4;
+  const hx = _pa.sx + (p.mode === 'rest' ? 0 : Math.sin(p.flapPhase * TAU) * 0.8), hyy = _pa.sy + bobFly;
+  HERO_SX = hx; HERO_SY = hyy;
+  const rest = p.mode === 'rest' && state === 'playing';
+  // halo
+  c.save(); c.globalCompositeOperation = 'lighter';
+  const gr = 66 + 20 * p.stamina + day.night * 18;
+  c.globalAlpha = clamp(day.night * (0.40 + 0.34 * p.stamina) + 0.04 + 0.07 * p.stamina, 0, 0.95);
+  c.drawImage(glowWarm, hx - gr, hyy - gr + 4, gr * 2, gr * 2);
+  c.restore();
+  // sprite
+  let alpha = 1;
+  if (p.invuln > 0 && state === 'playing') alpha = (Math.floor(simTime * 18) % 2 === 0) ? 0.38 : 1;
+  if (state === 'dying') alpha = clamp(1 - Math.max(0, dyingT - 0.45) * 1.7, 0.15, 1);
+  const spr = SPR.player, frame = rest ? 2 : flapFrame(p.flapPhase);
+  let tilt = rest ? 0 : p.bank * 0.55;
+  if (state === 'dying') tilt = (p.spin || 0) * 0.6;
+  c.save(); c.globalAlpha = alpha; c.translate(Math.round(hx), Math.round(hyy)); c.rotate(tilt);
+  c.drawImage(spr.frames[frame], -spr.cx, -spr.cy); c.restore();
+  if (state === 'over') return;
+  // decorative stamina shimmer (purely visual — flight is never limited)
+  const st = p.stamina, n = 8;
+  for (let k = 0; k < n; k++) {
+    const a = simTime * 0.8 + k * TAU / n, rad = 52 + st * 14 + Math.sin(simTime * 1.9 + k) * 3 * st;
+    const px = Math.round(hx + Math.cos(a) * rad), py = Math.round(hyy + 2 + Math.sin(a) * rad * 0.72);
+    const tw = 0.5 + 0.5 * Math.sin(simTime * 2.7 + k * 1.7);
+    c.globalAlpha = clamp((0.12 + 0.72 * st) * (0.35 + 0.65 * tw) * alpha, 0, 1);
+    c.fillStyle = k % 3 === 0 ? '#ffd36b' : k % 3 === 1 ? '#fff1c9' : '#ff9cc0';
+    const sz = (k % 2 === 0 && st > 0.45) ? 2 : 1;
+    c.fillRect(px, py, sz, sz);
+    if (st > 0.82 && k % 2 === 0) { c.globalAlpha *= 0.6; c.fillRect(px + 2, py - 1, 1, 1); c.fillRect(px - 1, py + 2, 1, 1); }
+  }
+  c.globalAlpha = 1;
+  // landing cue: tiny pollen sparkle on the nearest free perch in reach
+  if (state === 'playing' && p.mode === 'fly') {
+    const chase = freePerchNear(p.x, p.y, 58, p);
+    if (chase) {
+      projectTo(chase.x, chase.y, (chase.h || 18) + 5, _pa); if (_pa.zc > 8) {
+        const cx = Math.round(_pa.sx), cy = Math.round(_pa.sy), a = 0.45 + 0.45 * Math.sin(simTime * 6.5);
+        c.fillStyle = 'rgba(255,246,205,' + a.toFixed(3) + ')'; c.fillRect(cx - 1, cy, 3, 1); c.fillRect(cx, cy - 1, 1, 3);
+        c.fillStyle = 'rgba(255,255,255,' + a.toFixed(3) + ')'; c.fillRect(cx, cy, 1, 1);
+      }
+    }
+  }
+}
+
+/* --- 6g. In-world UI: lives, hint, Game Over ------------------------------- */
+const FONT = {
+  A: '01110/10001/10001/11111/10001/10001/10001', B: '11110/10001/10001/11110/10001/10001/11110',
+  C: '01111/10000/10000/10000/10000/10000/01111', D: '11110/10001/10001/10001/10001/10001/11110',
+  E: '11111/10000/10000/11110/10000/10000/11111', F: '11111/10000/10000/11110/10000/10000/10000',
+  G: '01111/10000/10000/10011/10001/10001/01111', H: '10001/10001/10001/11111/10001/10001/10001',
+  I: '11111/00100/00100/00100/00100/00100/11111', J: '00111/00010/00010/00010/10010/10010/01100',
+  K: '10001/10010/10100/11000/10100/10010/10001', L: '10000/10000/10000/10000/10000/10000/11111',
+  M: '10001/11011/10101/10101/10001/10001/10001', N: '10001/11001/10101/10011/10001/10001/10001',
+  O: '01110/10001/10001/10001/10001/10001/01110', P: '11110/10001/10001/11110/10000/10000/10000',
+  Q: '01110/10001/10001/10001/10101/10010/01101', R: '11110/10001/10001/11110/10100/10010/10001',
+  S: '01111/10000/10000/01110/00001/00001/11110', T: '11111/00100/00100/00100/00100/00100/00100',
+  U: '10001/10001/10001/10001/10001/10001/01110', V: '10001/10001/10001/10001/10001/01010/00100',
+  W: '10001/10001/10001/10101/10101/11011/10001', X: '10001/10001/01010/00100/01010/10001/10001',
+  Y: '10001/10001/01010/00100/00100/00100/00100', Z: '11111/00001/00010/00100/01000/10000/11111',
+  '0': '01110/10001/10011/10101/11001/10001/01110', '1': '00100/01100/00100/00100/00100/00100/01110',
+  '2': '01110/10001/00001/00010/00100/01000/11111', '3': '11110/00001/00001/01110/00001/00001/11110',
+  '4': '00010/00110/01010/10010/11111/00010/00010', '5': '11111/10000/11110/00001/00001/10001/01110',
+  '6': '00110/01000/10000/11110/10001/10001/01110', '7': '11111/00001/00010/00100/01000/01000/01000',
+  '8': '01110/10001/10001/01110/10001/10001/01110', '9': '01110/10001/10001/01111/00001/00010/01100',
+  ' ': '00000/00000/00000/00000/00000/00000/00000', '/': '00001/00010/00010/00100/01000/01000/10000',
+  '-': '00000/00000/00000/11111/00000/00000/00000', '.': '00000/00000/00000/00000/00000/00000/00100',
+  '!': '00100/00100/00100/00100/00100/00000/00100'
+};
+const FONT_CACHE = {}; for (const k in FONT) FONT_CACHE[k] = FONT[k].split('/');
+function drawText(c, str, x, y, sc, col, align, shadow) {
+  str = String(str).toUpperCase();
+  const cw = 6 * sc, tw = str.length * cw - sc;
+  let sx = align === 1 ? Math.round(x - tw / 2) : align === 2 ? Math.round(x - tw) : Math.round(x);
+  for (let pass = shadow ? 0 : 1; pass < 2; pass++) {
+    c.fillStyle = pass === 0 ? 'rgba(8,16,14,0.72)' : col;
+    const ox = pass === 0 ? sc : 0, oy = pass === 0 ? sc : 0;
+    for (let i = 0; i < str.length; i++) {
+      const gl = FONT_CACHE[str[i]] || FONT_CACHE[' '], gx = sx + i * cw + ox;
+      for (let r = 0; r < 7; r++) { const row = gl[r]; for (let q = 0; q < 5; q++) if (row[q] === '1') c.fillRect(gx + q * sc, y + r * sc + oy, sc, sc); }
+    }
+  }
+}
+function drawLifeIcon(c, x, y, alive) {
+  const body = alive ? '#3a1430' : 'rgba(20,34,30,0.75)', main = alive ? '#ff5f95' : 'rgba(68,88,82,0.55)', spot = alive ? '#ffe08a' : 'rgba(20,34,30,0.6)';
+  c.fillStyle = main;
+  c.fillRect(x + 1, y + 0, 3, 1); c.fillRect(x + 0, y + 1, 4, 2); c.fillRect(x + 0, y + 3, 3, 2); c.fillRect(x + 1, y + 5, 2, 1);
+  c.fillRect(x + 7, y + 0, 3, 1); c.fillRect(x + 7, y + 1, 4, 2); c.fillRect(x + 8, y + 3, 3, 2); c.fillRect(x + 8, y + 5, 2, 1);
+  c.fillStyle = body; c.fillRect(x + 5, y + 1, 1, 5); c.fillRect(x + 4, y, 1, 1); c.fillRect(x + 6, y, 1, 1); c.fillRect(x + 5, y + 6, 1, 1);
+  c.fillStyle = spot; if (alive) { c.fillRect(x + 1, y + 2, 2, 1); c.fillRect(x + 8, y + 2, 2, 1); }
+}
+function drawGameOver(c) {
+  c.fillStyle = 'rgba(8,14,22,0.52)'; c.fillRect(0, 0, VW, VH);
+  const pw = 238, ph = 92, px = Math.round((VW - pw) / 2), py = Math.round((VH - ph) / 2);
+  c.fillStyle = 'rgba(13,27,23,0.95)'; c.fillRect(px, py, pw, ph);
+  c.fillStyle = '#0a1411'; c.fillRect(px - 2, py - 2, pw + 4, 2); c.fillRect(px - 2, py + ph, pw + 4, 2); c.fillRect(px - 2, py, 2, ph); c.fillRect(px + pw, py, 2, ph);
+  c.fillStyle = '#cdb98c'; c.fillRect(px, py, pw, 1); c.fillRect(px, py + ph - 1, pw, 1); c.fillRect(px, py, 1, ph); c.fillRect(px + pw - 1, py, 1, ph);
+  c.fillStyle = '#3d5a4b';
+  for (let i = 0; i < 6; i++) { c.fillRect(px + 10 + i * 6, py - 2, 3, 2); c.fillRect(px + pw - 13 - i * 6, py - 2, 3, 2); }
+  drawLifeIcon(c, px + 24, py + 17, true); drawLifeIcon(c, px + pw - 36, py + 17, true);
+  drawText(c, 'GAME OVER', VW / 2, py + 16, 2, '#ffe7c2', 1, true);
+  drawText(c, 'THE FOREST RESTS', VW / 2, py + 38, 1, '#b9cbb1', 1, true);
+  c.fillStyle = 'rgba(205,185,140,0.35)'; c.fillRect(px + 28, py + 51, pw - 56, 1);
+  const blink = 0.62 + 0.38 * Math.sin(overT * 4.2);
+  c.globalAlpha = blink; drawText(c, 'PRESS ANY KEY OR CLICK TO FLY AGAIN', VW / 2, py + 62, 1, '#ffe7c2', 1, true); c.globalAlpha = 1;
+  drawText(c, 'A QUIET FOREST', VW / 2, py + 78, 1, '#7f9c8c', 1, true);
+}
+function drawUI(c) {
+  // three tiny wing icons tucked into the lower-left corner (no HUD bar)
+  for (let i = 0; i < 3; i++) drawLifeIcon(c, 9 + i * 15, VH - 14, i < lives);
+  // control hint fades after a few seconds
+  const ha = hintT < 6.2 ? 1 : clamp(1 - (hintT - 6.2) / 1.4, 0, 1);
+  if (ha > 0.01 && state === 'playing') {
+    const msg = 'WASD / ARROWS TO FLY  -  SPACE TO LAND', tw = msg.length * 6 - 1, bx = Math.round((VW - tw) / 2) - 8, by = VH - 35;
+    c.globalAlpha = ha * 0.62; c.fillStyle = '#0c1814'; c.fillRect(bx, by, tw + 16, 15);
+    c.globalAlpha = ha; c.fillStyle = 'rgba(216,198,154,0.55)'; c.fillRect(bx, by, tw + 16, 1); c.fillRect(bx, by + 14, tw + 16, 1);
+    drawText(c, msg, VW / 2, by + 4, 1, '#f1e4c6', 1, true); c.globalAlpha = 1;
+  }
+  if (state === 'over') drawGameOver(c);
+}
+
+/* --- 6h. Master render ---------------------------------------------------- */
+function renderGame() {
+  if (!bctx) return;
+  sampleDay(dayTime); updateCamBasis();
+  const c = bctx;
+  c.setTransform(1, 0, 0, 1, 0, 0); c.globalAlpha = 1; c.globalCompositeOperation = 'source-over';
+  fillScene();
+  drawBackdrop(c);
+  drawGroundDecals(c);
+  buildRQ(); drawRQ(c);
+  drawLightPass(c);
+  c.globalCompositeOperation = 'source-over'; c.globalAlpha = 1;
+  drawTrail(c);
+  drawHero(c);
+  drawWorldParticles(c);
+  if (vignette) c.drawImage(vignette, 0, 0);
+  if (hitFlash > 0.01) { c.fillStyle = 'rgba(255,225,235,' + (hitFlash * 0.42).toFixed(3) + ')'; c.fillRect(0, 0, VW, VH); }
+  drawUI(c);
+  if (mainCtx) {
+    mainCtx.imageSmoothingEnabled = false; mainCtx.globalAlpha = 1; mainCtx.globalCompositeOperation = 'source-over';
+    mainCtx.drawImage(buf, 0, 0, width, height);
+  }
+}
+
+/* ============================== 7. INPUT & LOOP =========================== */
+function onKeyDown(e) {
+  const c = e.code;
+  if (c === 'ArrowUp' || c === 'ArrowDown' || c === 'ArrowLeft' || c === 'ArrowRight' || c === 'Space') e.preventDefault();
+  if (state === 'over') { if (overT > 0.75) { resetSim(); } return; }
+  if (c === 'Space') {
+    keys.add(c);
+    if (!e.repeat && state === 'playing') toggleLand();
+    return;
+  }
+  if (keys.has(c)) return;
+  keys.add(c);
+}
+function onKeyUp(e) { keys.delete(e.code); }
+function onPointerDown() { if (state === 'over' && overT > 0.75) resetSim(); }
+function onBlur() { keys.clear(); }
+
+function setup() {
+  createCanvas(windowWidth, windowHeight); pixelDensity(1); noSmooth(); frameRate(60);
+  initParticles(); initTrail(); buildAllSprites(); placeWorld(); bakeGroundTexture(); resetSim(); resizeAll();
+  const boot = document.getElementById('boot'); if (boot) boot.remove();
+  window.addEventListener('resize', onWindowResize);
+  window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('keyup', onKeyUp);
+  window.addEventListener('blur', onBlur);
+  window.addEventListener('pointerdown', onPointerDown);
+}
+function draw() {
+  if (!bctx) return;
+  const dt = Math.min(deltaTime / 1000, 0.05);
+  updateSim(dt > 0 ? dt : 1 / 60);
+  renderGame();
+}
+window.addEventListener('load', function () {
+  if (typeof p5 === 'undefined') { const el = document.getElementById('err'); if (el) el.style.display = 'flex'; const b = document.getElementById('boot'); if (b) b.remove(); }
+});
+</script>
+</body>
+</html>
