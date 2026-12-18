@@ -188,8 +188,8 @@ export const GameHud: React.FC<GameHudProps> = ({
             </div>
             <div className="font-pixel text-[10px] text-[#cfe0d0] mt-1">
               {snap.pointerLocked || snap.mouseAimActive
-                ? 'MOUSE AIM: ON [M / ESC] · RIGHT-CLICK: MORPH'
-                : 'CLICK SKY: AIM · RIGHT-CLICK: MORPH'}
+                ? 'MOUSE AIM: ON [M / ESC] · [Q]: NEXT FORM · R-CLICK: MENU'
+                : 'CLICK SKY: AIM · [Q]: NEXT FORM · R-CLICK: MENU'}
             </div>
           </div>
         ) : (
@@ -370,9 +370,9 @@ export const GameHud: React.FC<GameHudProps> = ({
                     type="button"
                     onClick={blurRun(onOpenMorph)}
                     className="px-2 py-1 font-pixel text-[10px] cursor-pointer border bg-[#264b3a] border-[#ffd66b] text-[#ffe9ad] hover:bg-[#33634d]"
-                    title="Shapeshift Animal (Right-Click)"
+                    title="Shapeshift Animal (Q or Right-Click)"
                   >
-                    MORPH
+                    MORPH [Q]
                   </button>
                   <button
                     type="button"

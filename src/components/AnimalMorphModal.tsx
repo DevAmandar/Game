@@ -207,7 +207,7 @@ export const AnimalMorphModal: React.FC<AnimalMorphModalProps> = ({
         </div>
 
         <div className="mt-4 pt-2.5 border-t border-[#354f3f] flex items-center justify-between text-[10px] font-pixel text-[#a9bda8]">
-          <span>RIGHT-CLICK ANYWHERE · MORPH MENU</span>
+          <span>[Q]: QUICK SWITCH · RIGHT-CLICK: MORPH MENU</span>
           <span>ESC TO CLOSE</span>
         </div>
       </div>

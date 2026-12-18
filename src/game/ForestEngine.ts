@@ -1444,6 +1444,13 @@ export class ForestEngine {
     this.pushSnapshot(true);
   }
 
+  public cycleAnimalForm(): void {
+    if (this.mode === 'down') return;
+    const order: AnimalForm[] = ['butterfly', 'snake', 'frog'];
+    const next = order[(order.indexOf(this.animal) + 1) % order.length];
+    this.setAnimalForm(next);
+  }
+
   public setAnimalForm(nextForm: AnimalForm): void {
     this.audio.unlock();
     if (this.animal === nextForm) return;
@@ -1461,7 +1468,7 @@ export class ForestEngine {
 
     if (nextForm === 'snake') {
       // Ensure snake spawns on dry land if morphed over the pond
-      this.pushOutOfWater(this.playerPos, this.playerVel, false);
+      this.pushOutOfWater(this.playerPos, this.playerVel, false, 120);
       const dryY = Math.max(-0.28, groundHeightAt(this.playerPos.x, this.playerPos.z));
       this.mode = 'slither';
       this.playerPos.y = dryY;
@@ -1520,7 +1527,8 @@ export class ForestEngine {
   private pushOutOfWater(
     pos: THREE.Vector3,
     vel: THREE.Vector3,
-    _notifyPlayer: boolean
+    _notifyPlayer: boolean,
+    maxSteps = 14
   ): void {
     if (groundHeightAt(pos.x, pos.z) >= -0.3) return;
     let dx = pos.x - POND_CENTER.x;
@@ -1533,7 +1541,7 @@ export class ForestEngine {
     }
     const nx = dx / len;
     const nz = dz / len;
-    for (let step = 0; step < 14; step++) {
+    for (let step = 0; step < maxSteps; step++) {
       pos.x += nx * 0.14;
       pos.z += nz * 0.14;
       if (groundHeightAt(pos.x, pos.z) >= -0.28) break;
@@ -1941,6 +1949,7 @@ export class ForestEngine {
     }
     if (!e.repeat) {
       if (e.code === 'Space') this.triggerFlutterBoost();
+      if (e.code === 'KeyQ') this.cycleAnimalForm();
       if (e.code === 'KeyC') this.triggerDash();
       if (e.code === 'KeyE') this.togglePerch();
       if (e.code === 'KeyM') this.toggleMouseAim();
@@ -2177,7 +2186,7 @@ export class ForestEngine {
       (this.keys.has('KeyA') || this.keys.has('ArrowLeft') ? 1 : 0);
     const climbKey =
       (this.keys.has('Space') ? 1 : 0) -
-      (this.keys.has('ControlLeft') || this.keys.has('KeyQ') ? 1 : 0);
+      (this.keys.has('ControlLeft') || this.keys.has('ControlRight') ? 1 : 0);
     const gliding = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
 
     if (this.animal === 'snake') {
@@ -2393,7 +2402,7 @@ export class ForestEngine {
 
       const climbDir =
         (fwdInput > 0 || this.keys.has('Space') ? 1 : 0) -
-        (fwdInput < 0 || this.keys.has('KeyQ') || this.keys.has('ControlLeft') ? 1 : 0);
+        (fwdInput < 0 || this.keys.has('ControlLeft') || this.keys.has('ControlRight') ? 1 : 0);
       const climbSpeed = climbDir > 0 ? (sprint ? 10.4 : 6.0) : climbDir < 0 ? (sprint ? 9.5 : 6.4) : 0;
       this.playerVel.set(0, climbDir * climbSpeed, 0);
       this.playerPos.y += this.playerVel.y * dt;
