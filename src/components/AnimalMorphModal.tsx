@@ -123,6 +123,7 @@ export const AnimalMorphModal: React.FC<AnimalMorphModalProps> = ({
       onClick={onClose}
       onContextMenu={(e) => {
         e.preventDefault();
+        e.stopPropagation();
         onClose();
       }}
       role="dialog"

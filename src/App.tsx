@@ -89,9 +89,17 @@ export default function App() {
     const mount = canvasMountRef.current;
     if (!mount) return;
 
-    const engine = new ForestEngine(mount, (nextSnap) => {
-      setSnap(nextSnap);
-    });
+    const openMorphFromEngine = () => {
+      setMorphOpen(true);
+    };
+
+    const engine = new ForestEngine(
+      mount,
+      (nextSnap) => {
+        setSnap(nextSnap);
+      },
+      openMorphFromEngine
+    );
     engineRef.current = engine;
 
     const onKey = (e: KeyboardEvent) => {
@@ -102,10 +110,19 @@ export default function App() {
         setMorphOpen(false);
       }
     };
+
+    const onContextMenu = (e: MouseEvent) => {
+      e.preventDefault();
+      engine.releasePointerForMenu();
+      setMorphOpen(true);
+    };
+
     window.addEventListener('keydown', onKey);
+    window.addEventListener('contextmenu', onContextMenu);
 
     return () => {
       window.removeEventListener('keydown', onKey);
+      window.removeEventListener('contextmenu', onContextMenu);
       engine.dispose();
       engineRef.current = null;
     };
@@ -139,11 +156,7 @@ export default function App() {
         className="relative w-screen h-screen overflow-hidden bg-[#0d1914]"
         onContextMenu={(e) => {
           e.preventDefault();
-          if (morphOpen) {
-            setMorphOpen(false);
-          } else {
-            handleOpenMorph();
-          }
+          handleOpenMorph();
         }}
       >
         <div

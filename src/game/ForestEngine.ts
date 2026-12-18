@@ -144,6 +144,7 @@ const _col = new THREE.Color();
 export class ForestEngine {
   private container: HTMLElement;
   private onSnapshot: (snap: GameSnapshot) => void;
+  private onRequestMorph?: () => void;
   private renderer!: THREE.WebGLRenderer;
   private scene!: THREE.Scene;
   private camera!: THREE.PerspectiveCamera;
@@ -181,6 +182,7 @@ export class ForestEngine {
   private snakeBiteTimer = 0;
   private snakeBiteHitIds = new Set<number>();
   private climbingTree: TreeCollider | null = null;
+  private snakeClimbCooldown = 0;
   private autoLeapTimer = 0;
   private frogs: PondFrog[] = [];
   private wildSnakes: WildSnake[] = [];
@@ -255,9 +257,14 @@ export class ForestEngine {
   private geometries: THREE.BufferGeometry[] = [];
   private materials: THREE.Material[] = [];
 
-  constructor(container: HTMLElement, onSnapshot: (snap: GameSnapshot) => void) {
+  constructor(
+    container: HTMLElement,
+    onSnapshot: (snap: GameSnapshot) => void,
+    onRequestMorph?: () => void
+  ) {
     this.container = container;
     this.onSnapshot = onSnapshot;
+    this.onRequestMorph = onRequestMorph;
 
     this.handleResizeBound = this.onResize.bind(this);
     this.handleKeyDownBound = this.onKeyDown.bind(this);
@@ -1526,9 +1533,9 @@ export class ForestEngine {
     }
     const nx = dx / len;
     const nz = dz / len;
-    for (let step = 0; step < 30; step++) {
-      pos.x += nx * 0.35;
-      pos.z += nz * 0.35;
+    for (let step = 0; step < 14; step++) {
+      pos.x += nx * 0.14;
+      pos.z += nz * 0.14;
       if (groundHeightAt(pos.x, pos.z) >= -0.28) break;
     }
     const vDot = vel.x * nx + vel.z * nz;
@@ -1606,18 +1613,20 @@ export class ForestEngine {
 
   private triggerSnakeBite(): void {
     this.audio.unlock();
-    if (this.mode === 'down' || this.dashCooldown > 0 || this.energy < 0.1) return;
-    this.climbingTree = null;
+    if (this.mode === 'down' || this.dashCooldown > 0 || this.energy < 0.08) return;
+    if (this.climbingTree) {
+      this.climbingTree = null;
+    }
+    this.snakeClimbCooldown = 0.55;
     this.snakeBiteTimer = 0.28;
     this.snakeBiteHitIds.clear();
-    this.dashTimer = 0.24;
-    this.dashCooldown = 0.62;
-    this.energy = Math.max(0, this.energy - 0.12);
+    this.dashTimer = 0.16;
+    this.dashCooldown = 0.55;
+    this.energy = Math.max(0, this.energy - 0.1);
 
-    const cosP = Math.cos(this.playerAimPitch * 0.45);
-    const fwdX = -Math.sin(this.playerYaw) * cosP;
-    const fwdZ = -Math.cos(this.playerYaw) * cosP;
-    this.playerVel.set(fwdX * 16.5, Math.max(1.8, Math.sin(this.playerAimPitch) * 7.5 + 1.8), fwdZ * 16.5);
+    const fwdX = -Math.sin(this.playerYaw);
+    const fwdZ = -Math.cos(this.playerYaw);
+    this.playerVel.set(fwdX * 11.2, Math.max(this.playerVel.y, 1.2), fwdZ * 11.2);
     this.audio.playSnakeHiss();
 
     for (let i = 0; i < 8; i++) {
@@ -1625,12 +1634,12 @@ export class ForestEngine {
         this.playerPos.x + fwdX * 0.5,
         this.playerPos.y + 0.25,
         this.playerPos.z + fwdZ * 0.5,
-        fwdX * 3 + (Math.random() - 0.5) * 2.5,
-        0.8 + Math.random() * 1.5,
-        fwdZ * 3 + (Math.random() - 0.5) * 2.5,
+        fwdX * 2.5 + (Math.random() - 0.5) * 2.0,
+        0.6 + Math.random() * 1.2,
+        fwdZ * 2.5 + (Math.random() - 0.5) * 2.0,
         i % 2 === 0 ? 0xffe066 : 0x52d67a,
-        0.45,
-        1.1
+        0.42,
+        1.05
       );
     }
   }
@@ -1655,6 +1664,7 @@ export class ForestEngine {
         const dz = this.playerPos.z - this.climbingTree.z;
         const d = Math.hypot(dx, dz) || 1;
         this.climbingTree = null;
+        this.snakeClimbCooldown = 0.55;
         this.playerVel.set((dx / d) * 6.5, 6.2, (dz / d) * 6.5);
         this.audio.playSnakeHiss();
         return;
@@ -1952,6 +1962,12 @@ export class ForestEngine {
 
   private onPointerDown(e: PointerEvent): void {
     this.audio.unlock();
+    if (e.button === 2) {
+      e.preventDefault();
+      this.releasePointerForMenu();
+      this.onRequestMorph?.();
+      return;
+    }
     if (e.button !== 0) return;
     this.isPointerDown = true;
     this.lastPointerX = e.clientX;
@@ -2134,6 +2150,7 @@ export class ForestEngine {
     if (this.flutterBurstTimer > 0) this.flutterBurstTimer = Math.max(0, this.flutterBurstTimer - dt);
     if (this.frogTongueTimer > 0) this.frogTongueTimer = Math.max(0, this.frogTongueTimer - dt);
     if (this.snakeBiteTimer > 0) this.snakeBiteTimer = Math.max(0, this.snakeBiteTimer - dt);
+    if (this.snakeClimbCooldown > 0) this.snakeClimbCooldown = Math.max(0, this.snakeClimbCooldown - dt);
     if (this.autoLeapTimer > 0) this.autoLeapTimer = Math.max(0, this.autoLeapTimer - dt);
     if (this.waterWarnCooldown > 0) this.waterWarnCooldown = Math.max(0, this.waterWarnCooldown - dt);
 
@@ -2203,24 +2220,35 @@ export class ForestEngine {
       const rightZ = -Math.sin(this.playerYaw);
 
       const hasThrust = fwdInput !== 0 || strafeInput !== 0 || climbKey !== 0;
-      const thrustMag = fwdInput > 0 ? 18.0 : fwdInput < 0 ? -9.5 : 5.4;
-      const maxSpeed = this.dashTimer > 0 ? 16.0 : gliding ? 8.8 : fwdInput > 0 ? 10.6 : 5.6;
+      const thrustMag =
+        fwdInput > 0
+          ? gliding
+            ? 28.0
+            : 18.0
+          : fwdInput < 0
+            ? gliding
+              ? -14.0
+              : -9.5
+            : gliding
+              ? 9.0
+              : 5.4;
+      const maxSpeed =
+        this.dashTimer > 0 ? 18.0 : gliding ? 16.5 : fwdInput > 0 ? 10.6 : 5.6;
 
       if (this.dashTimer <= 0) {
-        this.playerVel.x += (fwdX * thrustMag + rightX * strafeInput * 11.0) * dt;
-        this.playerVel.z += (fwdZ * thrustMag + rightZ * strafeInput * 11.0) * dt;
+        const strafeMag = gliding ? 16.5 : 11.0;
+        this.playerVel.x += (fwdX * thrustMag + rightX * strafeInput * strafeMag) * dt;
+        this.playerVel.z += (fwdZ * thrustMag + rightZ * strafeInput * strafeMag) * dt;
 
         // Vertical 3D flight: follows mouse pitch when flying forward + Space/Q climb/dive
-        const pitchClimb = fwdInput > 0 ? fwdY * 16.5 : fwdY * 4.5;
-        this.playerVel.y += (pitchClimb + climbKey * 9.5) * dt;
+        const pitchClimb = fwdInput > 0 ? fwdY * (gliding ? 22.0 : 16.5) : fwdY * 4.5;
+        this.playerVel.y += (pitchClimb + climbKey * (gliding ? 13.0 : 9.5)) * dt;
 
         // Gentle hover stabilization when no vertical input & pitch is near level
-        if (!hasThrust && Math.abs(this.playerAimPitch) < 0.14 && !gliding) {
+        if (!hasThrust && Math.abs(this.playerAimPitch) < 0.14) {
           const floorY = groundHeightAt(this.playerPos.x, this.playerPos.z);
           const cruiseY = Math.max(-0.05, floorY) + 2.35;
           this.playerVel.y += (cruiseY - this.playerPos.y) * 2.4 * dt;
-        } else if (gliding) {
-          this.playerVel.y -= 1.2 * dt;
         }
 
         const dragH = Math.exp(-2.15 * dt);
@@ -2337,17 +2365,19 @@ export class ForestEngine {
     const rightX = Math.cos(this.playerYaw);
     const rightZ = -Math.sin(this.playerYaw);
 
-    // Check if snake should latch onto a tree trunk to climb
-    if (!this.climbingTree) {
-      const wantsClimb = fwdInput > 0 || this.keys.has('Space') || this.playerAimPitch > 0.14;
+    // Check if snake should latch onto a tree trunk to climb (only when pressing forward/Space, never passively on left-click bite!)
+    if (!this.climbingTree && this.snakeClimbCooldown <= 0) {
+      const wantsClimb = fwdInput > 0 || this.keys.has('Space');
       if (wantsClimb) {
         for (let i = 0; i < this.treeColliders.length; i++) {
           const t = this.treeColliders[i];
           const dx = this.playerPos.x - t.x;
           const dz = this.playerPos.z - t.z;
-          const d = Math.hypot(dx, dz);
-          if (d < t.trunkR + 0.72 && this.playerPos.y < t.crownBottomY - 0.3) {
+          const d = Math.hypot(dx, dz) || 0.001;
+          if (d < t.trunkR + 0.65 && this.playerPos.y < t.crownBottomY - 0.3) {
             this.climbingTree = t;
+            this.playerPos.x = t.x + (dx / d) * (t.trunkR + 0.34);
+            this.playerPos.z = t.z + (dz / d) * (t.trunkR + 0.34);
             this.playerVel.set(0, 0, 0);
             break;
           }
@@ -2359,16 +2389,16 @@ export class ForestEngine {
     if (this.climbingTree) {
       const t = this.climbingTree;
       let angle = Math.atan2(this.playerPos.z - t.z, this.playerPos.x - t.x);
-      angle += strafeInput * 2.1 * dt;
+      angle += strafeInput * (sprint ? 2.8 : 2.1) * dt;
 
       const climbDir =
         (fwdInput > 0 || this.keys.has('Space') ? 1 : 0) -
         (fwdInput < 0 || this.keys.has('KeyQ') || this.keys.has('ControlLeft') ? 1 : 0);
-      const climbSpeed = climbDir > 0 ? (sprint ? 8.8 : 5.8) : climbDir < 0 ? 6.4 : 0;
+      const climbSpeed = climbDir > 0 ? (sprint ? 10.4 : 6.0) : climbDir < 0 ? (sprint ? 9.5 : 6.4) : 0;
       this.playerVel.set(0, climbDir * climbSpeed, 0);
       this.playerPos.y += this.playerVel.y * dt;
 
-      const surfR = t.trunkR + 0.28;
+      const surfR = t.trunkR + 0.34;
       this.playerPos.x = t.x + Math.cos(angle) * surfR;
       this.playerPos.z = t.z + Math.sin(angle) * surfR;
       climbPitch = climbDir > 0 ? 1.15 : climbDir < 0 ? -1.0 : 0.7;
@@ -2385,23 +2415,50 @@ export class ForestEngine {
       const moveZ = fwdZ * fwdInput + rightZ * strafeInput;
       const moveMag = Math.hypot(moveX, moveZ);
 
-      const topSpeed = this.dashTimer > 0 ? 16.5 : sprint && this.energy > 0.05 ? 12.8 : 7.8;
+      const topSpeed = this.dashTimer > 0 ? 13.5 : sprint ? 14.8 : 8.2;
       if (this.dashTimer <= 0) {
         if (moveMag > 0.01) {
           const nx = moveX / moveMag;
           const nz = moveZ / moveMag;
-          this.playerVel.x = THREE.MathUtils.damp(this.playerVel.x, nx * topSpeed, 9.5, dt);
-          this.playerVel.z = THREE.MathUtils.damp(this.playerVel.z, nz * topSpeed, 9.5, dt);
+          this.playerVel.x = THREE.MathUtils.damp(this.playerVel.x, nx * topSpeed, 10.5, dt);
+          this.playerVel.z = THREE.MathUtils.damp(this.playerVel.z, nz * topSpeed, 10.5, dt);
         } else {
-          this.playerVel.x = THREE.MathUtils.damp(this.playerVel.x, 0, 10.5, dt);
-          this.playerVel.z = THREE.MathUtils.damp(this.playerVel.z, 0, 10.5, dt);
+          this.playerVel.x = THREE.MathUtils.damp(this.playerVel.x, 0, 11.5, dt);
+          this.playerVel.z = THREE.MathUtils.damp(this.playerVel.z, 0, 11.5, dt);
         }
+      } else {
+        // Smoothly damp bite lunge velocity instead of abrupt jump
+        this.playerVel.x = THREE.MathUtils.damp(this.playerVel.x, fwdX * 9.0, 5.5, dt);
+        this.playerVel.z = THREE.MathUtils.damp(this.playerVel.z, fwdZ * 9.0, 5.5, dt);
       }
+
+      const prevX = this.playerPos.x;
+      const prevZ = this.playerPos.z;
+      const wasDry = groundHeightAt(prevX, prevZ) >= -0.3;
 
       this.playerVel.y -= 20.0 * dt;
       this.playerPos.addScaledVector(this.playerVel, dt);
       this.resolveTreeCollision(this.playerPos, this.playerVel, 0.42, true);
-      this.pushOutOfWater(this.playerPos, this.playerVel, true);
+
+      // Slide smoothly along pond shoreline instead of snapping/teleporting
+      if (wasDry && groundHeightAt(this.playerPos.x, this.playerPos.z) < -0.3) {
+        const tryXOk = groundHeightAt(this.playerPos.x, prevZ) >= -0.3;
+        const tryZOk = groundHeightAt(prevX, this.playerPos.z) >= -0.3;
+        if (tryXOk) {
+          this.playerPos.z = prevZ;
+          this.playerVel.z = 0;
+        } else if (tryZOk) {
+          this.playerPos.x = prevX;
+          this.playerVel.x = 0;
+        } else {
+          this.playerPos.x = prevX;
+          this.playerPos.z = prevZ;
+          this.playerVel.x *= 0.2;
+          this.playerVel.z *= 0.2;
+        }
+      } else {
+        this.pushOutOfWater(this.playerPos, this.playerVel, false);
+      }
 
       const dist = Math.hypot(this.playerPos.x, this.playerPos.z);
       if (dist > 82 && dist > 0.001) {
@@ -2530,23 +2587,30 @@ export class ForestEngine {
     const rightZ = -Math.sin(this.playerYaw);
 
     const prevSurf = this.getFrogSurfaceAt(this.playerPos.x, this.playerPos.z);
+    const isAirJumping = this.autoLeapTimer > 0 || this.playerVel.y > 0.65;
     const isGrounded =
-      this.autoLeapTimer <= 0 &&
-      (this.inWater || (this.playerPos.y <= prevSurf.y + 0.1 && this.playerVel.y <= 0.25));
+      !isAirJumping && (this.inWater || this.playerPos.y <= prevSurf.y + 0.38);
 
     const moveX = fwdX * fwdInput + rightX * strafeInput;
     const moveZ = fwdZ * fwdInput + rightZ * strafeInput;
     const moveMag = Math.hypot(moveX, moveZ);
 
-    const moveSpeed = this.inWater ? 4.2 : sprint ? 9.6 : 6.4;
+    const moveSpeed = this.inWater
+      ? sprint
+        ? 7.8
+        : 4.6
+      : sprint
+        ? 13.2
+        : 7.2;
+
     if (this.autoLeapTimer <= 0) {
       if (isGrounded) {
         if (moveMag > 0.01) {
           const nx = moveX / moveMag;
           const nz = moveZ / moveMag;
-          this.playerVel.x = THREE.MathUtils.damp(this.playerVel.x, nx * moveSpeed, 10.0, dt);
-          this.playerVel.z = THREE.MathUtils.damp(this.playerVel.z, nz * moveSpeed, 10.0, dt);
-          this.flapPhase += dt * (this.inWater ? 8 : sprint ? 15 : 10.5);
+          this.playerVel.x = THREE.MathUtils.damp(this.playerVel.x, nx * moveSpeed, 12.0, dt);
+          this.playerVel.z = THREE.MathUtils.damp(this.playerVel.z, nz * moveSpeed, 12.0, dt);
+          this.flapPhase += dt * (this.inWater ? (sprint ? 12 : 8) : sprint ? 17 : 11);
         } else {
           this.playerVel.x = THREE.MathUtils.damp(this.playerVel.x, 0, 12.0, dt);
           this.playerVel.z = THREE.MathUtils.damp(this.playerVel.z, 0, 12.0, dt);
@@ -2554,13 +2618,13 @@ export class ForestEngine {
       } else if (moveMag > 0.01) {
         const nx = moveX / moveMag;
         const nz = moveZ / moveMag;
-        this.playerVel.x += nx * 4.5 * dt;
-        this.playerVel.z += nz * 4.5 * dt;
+        this.playerVel.x = THREE.MathUtils.damp(this.playerVel.x, nx * moveSpeed * 0.9, 4.5, dt);
+        this.playerVel.z = THREE.MathUtils.damp(this.playerVel.z, nz * moveSpeed * 0.9, 4.5, dt);
       }
     }
 
     const wasInWater = this.inWater;
-    const wasAirborne = this.playerPos.y > prevSurf.y + 0.25;
+    const wasAirborne = this.playerPos.y > prevSurf.y + 0.38;
 
     if (this.inWater && this.playerVel.y <= 0.5) {
       // Buoyant underwater swim sink
@@ -2581,8 +2645,14 @@ export class ForestEngine {
     }
 
     const surf = this.getFrogSurfaceAt(this.playerPos.x, this.playerPos.z);
-    const inDeepPond = !surf.onPlatform && surf.terrainY < -0.36;
+    const inDeepPond = !surf.onPlatform && surf.terrainY < -0.38;
     const floorCap = inDeepPond ? Math.max(surf.terrainY + 0.05, -1.25) : surf.y;
+
+    // Keep grounded frog glued smoothly to downhill dirt slopes instead of micro-falling
+    if (!isAirJumping && !inDeepPond && this.playerPos.y > floorCap && this.playerPos.y <= floorCap + 0.34) {
+      this.playerPos.y = floorCap;
+      this.playerVel.y = 0;
+    }
 
     if (this.playerPos.y <= floorCap) {
       this.playerPos.y = floorCap;
@@ -2592,7 +2662,7 @@ export class ForestEngine {
       }
     }
 
-    this.inWater = inDeepPond && this.playerPos.y < -0.26;
+    this.inWater = inDeepPond && this.playerPos.y < -0.34;
     if (this.inWater) {
       if (!wasInWater) {
         this.audio.playSplash();

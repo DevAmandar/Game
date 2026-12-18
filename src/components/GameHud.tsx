@@ -403,7 +403,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                   className="hover:text-[#ffd966] cursor-pointer whitespace-nowrap"
                 >
                   {snap.animal === 'butterfly'
-                    ? 'GLIDE'
+                    ? 'FAST FLY'
                     : snap.animal === 'snake'
                       ? 'FAST SLITHER'
                       : 'SPRINT HOP'}{' '}
